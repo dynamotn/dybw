@@ -798,7 +798,10 @@ fn cell(item: &ItemSummary, field: Field) -> Option<&str> {
 /// escapes in text output.
 fn escape(text: &str) -> String {
     text.chars().fold(String::new(), |mut s, c| {
-        if c.is_control() {
+        // Bidi marks, embeddings, overrides and isolates too: they can reorder what a terminal shows.
+        let bidi =
+            matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+        if c.is_control() || bidi {
             s.push_str(&format!("\\x{:02x}", u32::from(c)));
         } else {
             s.push(c);

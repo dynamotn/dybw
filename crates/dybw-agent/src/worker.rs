@@ -402,7 +402,10 @@ fn on_msg<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, Msg { cmd, 
     {
         let mut st = shared.state.borrow_mut();
         st.seen = Some(now);
-        if !matches!(cmd, Cmd::Status | Cmd::IdleCheck | Cmd::SshKeys(_) | Cmd::LoginToken { .. }) {
+        if !matches!(
+            cmd,
+            Cmd::Status | Cmd::IdleCheck | Cmd::SshKeys(_) | Cmd::LoginToken { .. } | Cmd::KeychainList { .. }
+        ) {
             st.last_used = Some(now);
         }
     }

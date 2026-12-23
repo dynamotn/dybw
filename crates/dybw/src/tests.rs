@@ -893,6 +893,13 @@ fn text_output_escapes_control_characters_but_get_and_raw_do_not() {
     let nasty = ItemSummary { name: Some(s("a\tb\nc\x1b[31m")), user: Some(s("u\r")), ..item("1", "x", None) };
     let (r, _) = one(&["list", "--fields", "name,user"], Reply::Items { items: vec![nasty.clone()] });
     assert_eq!(r.1, "a\\x09b\\x0ac\\x1b[31m\tu\\x0d\n");
+    // Bidi controls are escaped as well; other non-ASCII text is not.
+    let bidi = ItemSummary {
+        name: Some(s("\u{202E}a\u{2066}b\u{200E}\u{200F}\u{061C}\u{202A}\u{2069}é")),
+        ..item("1", "x", None)
+    };
+    let (r, _) = one(&["list"], Reply::Items { items: vec![bidi] });
+    assert_eq!(r.1, "\\x202ea\\x2066b\\x200e\\x200f\\x61c\\x202a\\x2069é\n");
     let (r, _) = one(&["list", "--raw", "--fields", "name"], Reply::Items { items: vec![nasty] });
     assert!(r.1.contains("\\u001b") && r.1.contains("\\n"), "{}", r.1);
     let (r, _) = one(&["get", "n"], Reply::Value { value: secret("p\tw") });

@@ -998,8 +998,14 @@ mod tests {
         assert_eq!(agent.dispatch(Op::Unlock { profile: Some("work".into()) }).await, Reply::Done);
         clock.advance(2 * MIN, 2 * MIN);
         assert!(unlocked(&agent, "work").await, "used 2 minutes ago");
+        // Nor is a Keychain listing.
+        let list = agent.dispatch(Op::KeychainList { profile: Some("work".into()) }).await;
+        assert!(matches!(list, Reply::Keychain { .. }), "{list:?}");
         clock.advance(4 * MIN, 4 * MIN);
-        assert!(!unlocked(&agent, "work").await, "10 minutes in, 6 since the use: the status at minute 6 was no use");
+        assert!(
+            !unlocked(&agent, "work").await,
+            "10 minutes in, 6 since the use: the status and listing at minute 6 were no use"
+        );
     }
 
     #[tokio::test]
