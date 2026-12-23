@@ -215,7 +215,7 @@ pub enum Cmd {
     },
     /// Lock and end the thread.
     Exit,
-    /// Test only: wait for the login, unlock, sync or mirror run in flight, then answer.
+    /// Test only: wait for the login, unlock or sync in flight, and the mirror run queued, then answer.
     #[cfg(test)]
     Settle,
     /// Test only: how many items this worker has opened.
@@ -299,6 +299,8 @@ struct Shared {
     op: tokio::sync::Mutex<()>,
     /// One confirmation on the screen at a time: a second request waits for the first answer.
     asking: tokio::sync::Mutex<()>,
+    /// One Keychain mirror run at a time. Not `op`: a Keychain prompt must not hold up a sync, a write or a login.
+    mirror: tokio::sync::Mutex<()>,
     /// One Keychain mirror run or removal at a time, held on the blocking thread that calls the Keychain.
     keychain: std::sync::Arc<std::sync::Mutex<()>>,
 }
@@ -593,6 +595,7 @@ async fn run_long<H: Host>(shared: Rc<Shared>, host: Rc<H>, ctx: Rc<Ctx>, long: 
         #[cfg(test)]
         Long::Settle => {
             let _op = shared.op.lock().await;
+            let _mirror = shared.mirror.lock().await;
             Reply::Done
         }
         #[cfg(test)]

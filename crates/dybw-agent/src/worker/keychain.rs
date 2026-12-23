@@ -1,6 +1,7 @@
 //! The Keychain mirror on the worker ([`crate::keychain`], ADR 0026). A run is planned on the worker's thread under one
 //! short borrow of the unlocked vault, then the Keychain calls run on a blocking thread, so a Keychain prompt never
-//! holds up a lock or a read. Every run and every removal takes the profile's one Keychain lock on that thread, and
+//! holds up a lock or a read. Runs are ordered by a lock of their own, not by `op`: a sync, a write or a login never
+//! waits for one (a removal may wait, below, for the Keychain call in flight). Every run and every removal takes the profile's one Keychain lock on that thread, and
 //! reads the switch and the report again under it: a removal that started while a run was writing still sees (and
 //! removes) what it wrote, and a run that starts after the switch went off writes nothing.
 
@@ -45,7 +46,7 @@ async fn run<H: Host>(
 
 /// One mirror run, after an unlock or a sync: nothing at all, not even a scan, while the switch is off.
 pub(super) async fn mirror<H: Host>(shared: &Shared, host: &H, ctx: &Ctx) -> Reply {
-    let _op = shared.op.lock().await;
+    let _one = shared.mirror.lock().await;
     let switch = ctx.paths.keychain.clone();
     if !keychain::enabled(&switch) {
         return Reply::Done;
@@ -56,7 +57,8 @@ pub(super) async fn mirror<H: Host>(shared: &Shared, host: &H, ctx: &Ctx) -> Rep
 }
 
 /// Turn the switch off, then delete every copy this profile made (`disable`, a new login, a purge), audited under
-/// `caller` with `why`. The copies go even when the switch file cannot be removed: that is logged and returned.
+/// `caller` with `why`. The copies go even when the switch file cannot be removed; that, and a report that cannot be
+/// read (so which copies there are is unknown), is logged and returned.
 pub(super) async fn clear<H: Host>(
     shared: &Shared,
     host: &H,
@@ -67,8 +69,15 @@ pub(super) async fn clear<H: Host>(
     let off = keychain::set_switch(&ctx.paths.keychain, false).inspect_err(|e| {
         tracing::warn!(profile = %ctx.profile.name, "the Keychain mirror's switch was not removed: {}", e.kind());
     });
+    let listed = match keychain::read(&ctx.paths.keychain_report) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    let listed = listed.inspect_err(|e| {
+        tracing::warn!(profile = %ctx.profile.name, "the Keychain copies are not known, none was removed: {e}");
+    });
     run(shared, host, ctx, caller.clone(), move |kc, last| keychain::clear(kc, last, why)).await;
-    off
+    off.and(listed)
 }
 
 fn audit(ctx: &Ctx, caller: &Caller, op: &'static str, verdict: Verdict) {

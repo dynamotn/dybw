@@ -503,17 +503,21 @@ async fn the_listing_shows_an_ai_caller_names_only() {
 }
 
 #[tokio::test]
-async fn a_report_that_cannot_be_saved_still_leaves_the_audit() {
-    let false = crate::skipped_as_root(crate::ROOT_BYPASSES) else { return };
+async fn a_report_that_cannot_be_read_or_saved_still_leaves_the_audit_and_fails_a_disable() {
     let ciphers = vec![marked("c1", "svc.one", &[])];
     let (dir, rig) = mirrored(&ciphers).await;
-    let state = paths(dir.path(), &rig).state;
-    let mode = |m| std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
-    mode(0o500);
+    // A directory in its place: no one, root included, reads or replaces it.
+    let file = paths(dir.path(), &rig).keychain_report;
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
     let mut seen = 0;
     audited(&rig, &mut seen);
-    sync(&rig, &[marked("c1", "svc.moved", &[])]).await;
-    mode(0o700);
+    // Read as no report: the copy is written again, in place, and that is audited though it cannot be saved.
+    sync(&rig, &ciphers).await;
     assert_eq!(audited(&rig, &mut seen), [line("keychain-update", "c1", Verdict::Confirmed, None)]);
-    assert_eq!(report(dir.path(), &rig).copies["c1"].service, "svc.one", "the old report stays");
+    // Which copies there are is unknown: a disable says it failed.
+    assert_eq!(disable(&rig).await, Reply::Error { error: AgentError::Internal });
+    assert_eq!(audited(&rig, &mut seen), [("keychain-disable", None, Verdict::Failed, None)]);
+    assert!(!paths(dir.path(), &rig).keychain.exists(), "the switch is off all the same");
+    assert!(fake(&rig).stored("c1").is_some());
 }
