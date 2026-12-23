@@ -537,8 +537,12 @@ fn spawn<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, long: Long, 
         st.next_id += 1;
         st.next_id
     };
+    // A lock never cancels a `disable`: the switch must go off, and the copies with it, whatever comes after.
+    let lockable = !matches!(long, Long::KeychainDisable(_));
     let work = tokio::task::spawn_local(run_long(shared.clone(), host.clone(), ctx.clone(), long, reply.is_some()));
-    shared.state.borrow_mut().inflight.insert(id, work.abort_handle());
+    if lockable {
+        shared.state.borrow_mut().inflight.insert(id, work.abort_handle());
+    }
     let (shared, host, ctx) = (shared.clone(), host.clone(), ctx.clone());
     tokio::task::spawn_local(async move {
         let answer = match work.await {
@@ -571,7 +575,7 @@ async fn run_long<H: Host>(shared: Rc<Shared>, host: Rc<H>, ctx: Rc<Ctx>, long: 
             if done.is_ok() {
                 pin::drop_all(&shared, &ctx, &caller, "a new login");
                 // So are the Keychain copies, and the switch: a new account session turns the mirror on again.
-                let _ = keychain::clear(&shared, &*host, &ctx, &caller, "a new login").await;
+                keychain::clear_for(&shared, &*host, &ctx, &caller, "a new login").await;
             }
             outcome(done)
         }
@@ -1180,7 +1184,7 @@ async fn purge<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, caller: &Caller, s
         st.ssh_held.clear();
     }
     pin::drop_all(shared, ctx, caller, "the profile was purged");
-    let _ = keychain::clear(shared, host, ctx, caller, "the profile was purged").await;
+    keychain::clear_for(shared, host, ctx, caller, "the profile was purged").await;
     let removed = match std::fs::remove_dir_all(&ctx.paths.cache) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),

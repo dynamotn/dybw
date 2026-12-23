@@ -1195,10 +1195,11 @@ fn doctor_reports_the_keychain_switch_the_copies_and_the_skipped_items() {
     write_config(base.path());
     let config = dybw_agent::config::Config::load(&base.path().join(".config/dybw/config.toml")).unwrap();
     let paths = dybw_agent::paths::ProfilePaths::with(base.path(), &config.profile(Some("work")).unwrap());
+    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(base.path()).unwrap());
     let doctor = |names_only| {
         let mut out = vec![];
         let mut r = crate::doctor::Report { out: &mut out, failed: false };
-        crate::doctor::keychain_mirror(&paths, names_only, &mut r).unwrap();
+        crate::doctor::keychain_mirror(&paths, uid, names_only, &mut r).unwrap();
         (r.failed, String::from_utf8(out).unwrap())
     };
     let (failed, out) = doctor(false);
@@ -1213,13 +1214,21 @@ fn doctor_reports_the_keychain_switch_the_copies_and_the_skipped_items() {
         "skipped": [
             { "item": "k1", "service": null, "reason": "wrong-type" },
             { "item": "r1", "service": "svc.r", "reason": "reprompt" },
+            { "item": "", "service": null, "reason": "the Keychain cannot be read: the Keychain is not available" },
         ],
     });
     std::fs::write(&paths.keychain_report, report.to_string()).unwrap();
     let (failed, out) = doctor(false);
     assert!(!failed && out.contains("[warning] keychain mirror: off, but 1 copies were not removed"), "{out}");
+    // A switch others can read is not trusted: off, and a problem.
     std::fs::write(&paths.keychain, "on").unwrap();
+    let mode = |m| std::fs::set_permissions(&paths.keychain, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+    mode(0o644);
+    let (failed, out) = doctor(false);
+    assert!(failed && out.contains("[problem] keychain switch:") && out.contains("keychain mirror: off, but"), "{out}");
+    mode(0o600);
     let (_, out) = doctor(false);
+    assert!(out.contains("[warning] keychain skipped: the Keychain: the Keychain cannot be read"), "{out}");
     assert!(out.contains("[ok] keychain mirror: on, 1 copies"), "{out}");
     assert!(out.contains("[warning] keychain skipped: no service (item k1): wrong-type"), "{out}");
     assert!(out.contains("[warning] keychain skipped: svc.r (item r1): reprompt"), "{out}");

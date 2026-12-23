@@ -548,7 +548,7 @@ mod tests {
             device: dir.join("state/devices/dybw"),
             unlock: dir.join("state/unlock"),
             keychain: dir.join("state/keychain"),
-            keychain_report: dir.join("state/keychain.json"),
+            keychain_report: dir.join("state/keychain-report.json"),
             cache: dir.join("cache"),
         };
         Ctx {

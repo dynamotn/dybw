@@ -24,7 +24,7 @@ pub struct ProfilePaths {
     /// `<state>/keychain`: the Keychain mirror's device switch (ADR 0026), on while it is a regular file. Device
     /// state, never `config.toml`, never synced.
     pub keychain: PathBuf,
-    /// `<state>/keychain.json`: what the mirror last did: the copies it made (with a keyed fingerprint of each value,
+    /// `<state>/keychain-report.json`: what the mirror last did: the copies it made (with a keyed fingerprint of each value,
     /// never the value) and the items it skipped, with why.
     pub keychain_report: PathBuf,
     /// `<home>/.cache/dybw/profiles/<p>`.
@@ -48,7 +48,8 @@ impl ProfilePaths {
             device: state.join("devices/dybw"),
             unlock: state.join("unlock"),
             keychain: state.join("keychain"),
-            keychain_report: state.join("keychain.json"),
+            // A stem of its own: the atomic write's temporary file (`<stem>.tmp<pid>`) must differ from the switch's.
+            keychain_report: state.join("keychain-report.json"),
             cache: home.join(".cache/dybw/profiles").join(&profile.name),
             state,
         }
@@ -103,7 +104,9 @@ mod tests {
         assert_eq!(p.device, Path::new("/h/.local/state/dybw/profiles/w/devices/dybw"));
         assert_eq!(p.unlock, Path::new("/h/.local/state/dybw/profiles/w/unlock"));
         assert_eq!(p.keychain, Path::new("/h/.local/state/dybw/profiles/w/keychain"));
-        assert_eq!(p.keychain_report, Path::new("/h/.local/state/dybw/profiles/w/keychain.json"));
+        assert_eq!(p.keychain_report, Path::new("/h/.local/state/dybw/profiles/w/keychain-report.json"));
+        // `write_atomic` writes `path.with_extension("tmp<pid>")` first: the two files never share one.
+        assert_ne!(p.keychain.with_extension("tmp1"), p.keychain_report.with_extension("tmp1"));
         assert_eq!(p.cache, Path::new("/h/.cache/dybw/profiles/w"));
     }
 

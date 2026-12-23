@@ -213,6 +213,12 @@ async fn excluded_items_never_reach_the_keychain_and_each_says_why() {
     reprompt["reprompt"] = json!(1);
     let mut own = marked("t2", "svc.own", &[("keychain:password", " JBSWY3DPEHPK3PXP ")]);
     own["login"]["totp"] = json!(enc("JBSWY3DPEHPK3PXP"));
+    let mut spaced = marked("t3", "svc.spaced", &[("keychain:password", "jbsw y3dp ehpk 3pxp")]);
+    spaced["login"]["totp"] = json!(enc("otpauth://totp/x?issuer=a&secret=JBSWY3DPEHPK3PXP"));
+    let mut steam = marked("t4", "svc.steam", &[("keychain:password", "abcdefgh")]);
+    steam["login"]["totp"] = json!(enc("steam://ABCDEFGH"));
+    let mut padded = marked("t6", "svc.padded", &[("keychain:password", "JBSWY3DP==")]);
+    padded["login"]["totp"] = json!(enc("jbsw y3dp"));
     let mut trashed = marked("x1", "svc.trash", &[]);
     trashed["deletedDate"] = json!("2026-02-01T00:00:00.000Z");
     let mut first = marked("d1", "svc.dup", &[]);
@@ -223,19 +229,25 @@ async fn excluded_items_never_reach_the_keychain_and_each_says_why() {
         reprompt,
         marked("t1", "svc.otp", &[("keychain:password", "OTPAUTH://totp/x?secret=JBSWY3DPEHPK3PXP")]),
         own,
+        spaced,
+        steam,
+        marked("t5", "svc.steamuri", &[("keychain:password", "Steam://ABCDEFGH")]),
+        padded,
         trashed,
         first,
         marked("d2", "svc.dup", &[]),
         marked("i1", "bad\0service", &[]),
         marked("b1", "svc.bytes", &[("keychain:password", "AAEC"), ("keychain:encoding", "base64")]),
+        // Bytes that are not text: never a seed.
+        marked("b2", "svc.binary", &[("keychain:password", "/w=="), ("keychain:encoding", "base64")]),
     ];
     let (dir, rig) = mirrored(&ciphers).await;
-    // Only the base64 item and the winner of the two that share a service are copied.
+    // Only the base64 items and the winner of the two that share a service are copied.
     let ids: Vec<_> = fake(&rig).all().into_iter().map(|s| s.id.unwrap()).collect();
     assert!(ids.iter().all(|id| id.starts_with("work/")), "labelled per profile: {ids:?}");
     let mut ids: Vec<_> = ids.iter().map(|id| id.trim_start_matches("work/").to_owned()).collect();
     ids.sort();
-    assert_eq!(ids, ["b1", "d1"]);
+    assert_eq!(ids, ["b1", "b2", "d1"]);
     assert_eq!(fake(&rig).stored("work/b1").unwrap().value.to_vec(), [0, 1, 2]);
     let skipped: Vec<_> = report(dir.path(), &rig).skipped.into_iter().map(|s| (s.item, s.reason)).collect();
     let want = [
@@ -245,12 +257,16 @@ async fn excluded_items_never_reach_the_keychain_and_each_says_why() {
         ("n1", "note-value"),
         ("t1", "totp-seed"),
         ("t2", "totp-seed"),
+        ("t6", "totp-seed"),
         ("r1", "reprompt"),
+        ("t3", "totp-seed"),
+        ("t4", "totp-seed"),
+        ("t5", "totp-seed"),
     ];
     assert_eq!(skipped, want.map(|(i, r)| (i.to_owned(), r.to_owned())));
     let mut seen = 0;
     let skips: Vec<_> = want.iter().map(|(i, r)| line("keychain-skip", i, Verdict::Denied, Some(r))).collect();
-    let adds = ["b1", "d1"].map(|id| line("keychain-add", id, Verdict::Confirmed, None));
+    let adds = ["b2", "b1", "d1"].map(|id| line("keychain-add", id, Verdict::Confirmed, None));
     let mut all = vec![("keychain-enable", None, Verdict::Confirmed, None)];
     all.extend(adds);
     all.extend(skips);
@@ -290,6 +306,27 @@ async fn bad_app_paths_are_left_out_and_reported() {
     all.push(format!("{} (the Keychain refused it)", refused.display()));
     assert_eq!(add.dropped, all);
     assert_eq!(add.apps.len(), 2, "the apps asked for: {:?}", add.apps);
+    // The report lists the apps the copy trusts, and the refused one apart; it forces no replace at the next sync.
+    let c1 = &report(dir.path(), &rig).copies["c1"];
+    assert_eq!(
+        (c1.apps.clone(), c1.refused.clone()),
+        (vec![good.display().to_string()], vec![refused.display().to_string()])
+    );
+    let mut seen = rig.audit.events().len();
+    sync(&rig, &[marked("c1", "svc.one", &[("keychain:app", &list.join("\n"))])]).await;
+    assert!(audited(&rig, &mut seen).is_empty());
+}
+
+#[tokio::test]
+async fn a_switch_that_is_not_trusted_is_off() {
+    let ciphers = [marked("c1", "svc.one", &[])];
+    let (dir, rig) = mirrored(&ciphers).await;
+    let switch = paths(dir.path(), &rig).keychain;
+    std::fs::set_permissions(&switch, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    fake(&rig).fail_next(Error::Denied);
+    sync(&rig, &[marked("c1", "svc.moved", &[])]).await;
+    assert_eq!(fake(&rig).list_ours(), Err(Error::Denied), "no Keychain call");
+    assert_eq!(stored(&rig, "c1"), copy("old-pass", "svc.one", "me"));
 }
 
 #[tokio::test]
@@ -360,9 +397,15 @@ async fn a_keychain_error_never_fails_the_unlock_or_the_sync() {
     let mut seen = 0;
     let unread = Some("the Keychain cannot be read: the Keychain is not available".to_owned());
     assert_eq!(audited(&rig, &mut seen)[1..], [("keychain-skip", None, Verdict::Denied, unread)]);
-    assert!(fake(&rig).all().is_empty() && !paths(dir.path(), &rig).keychain_report.exists());
+    assert!(fake(&rig).all().is_empty());
+    // Kept in the report: the same failure at the next sync is not audited again.
+    assert_eq!(report(dir.path(), &rig).skipped.len(), 1);
+    fake(&rig).fail_next(Error::Unavailable);
+    sync(&rig, &ciphers).await;
+    assert!(audited(&rig, &mut seen).is_empty());
     sync(&rig, &ciphers).await;
     assert_eq!(audited(&rig, &mut seen), [line("keychain-add", "c1", Verdict::Confirmed, None)]);
+    assert!(report(dir.path(), &rig).skipped.is_empty(), "gone once the Keychain answers");
 }
 
 #[tokio::test]
@@ -515,6 +558,46 @@ async fn a_new_login_and_a_purge_remove_the_copies_and_turn_the_switch_off() {
     assert!(fake(&rig).all().is_empty() && !switch.exists());
     let last = rig.audit.events().into_iter().rfind(|e| e.op == "keychain-remove").unwrap();
     assert_eq!(last.keychain.unwrap().reason.as_deref(), Some("the profile was purged"));
+    assert!(!rig.audit.events().iter().any(|e| e.op == "keychain-clear"), "nothing failed");
+}
+
+#[tokio::test]
+async fn a_login_or_a_purge_whose_removal_fails_says_so() {
+    let ciphers = [marked("c1", "svc.one", &[])];
+    let (dir, rig) = mirrored(&ciphers).await;
+    let p = paths(dir.path(), &rig);
+    let cleared = |rig: &Rig| {
+        rig.audit.events().into_iter().filter(|e| e.op == "keychain-clear").map(|e| e.verdict).collect::<Vec<_>>()
+    };
+    // A switch that cannot be removed (a directory in its place).
+    std::fs::remove_file(&p.keychain).unwrap();
+    std::fs::create_dir(&p.keychain).unwrap();
+    rig.host.answer(crate::host::fake::Answer::Text("user.0b3b6d1e-6f3a-4a52-9f54-2f1c8f0c9a11"));
+    rig.host.answer(crate::host::fake::Answer::Text("abcdefghij0123456789"));
+    assert_eq!(rig.agent.dispatch(Op::Login { profile: Some("work".into()) }).await, Reply::Done);
+    assert_eq!(cleared(&rig), [Verdict::Failed]);
+    std::fs::remove_dir(&p.keychain).unwrap();
+    // A report that cannot be read.
+    std::fs::remove_file(&p.keychain_report).unwrap();
+    std::fs::create_dir(&p.keychain_report).unwrap();
+    rig.host.allow();
+    assert_eq!(rig.agent.dispatch(Op::Purge { profile: Some("work".into()) }).await, Reply::Done);
+    assert_eq!(cleared(&rig), [Verdict::Failed, Verdict::Failed]);
+}
+
+#[tokio::test]
+async fn a_lock_does_not_cancel_a_disable() {
+    let ciphers = [marked("c1", "svc.one", &[])];
+    let (dir, rig) = mirrored(&ciphers).await;
+    let worker = rig.agent.running("work").unwrap();
+    let now = crate::agent::Clock::mono(&*rig.clock);
+    // A sync that never ends holds `op`; the disable waits for it, then a lock comes.
+    rig.host.world().sync_hangs = true;
+    let _sync = worker.post(Cmd::Sync, now);
+    let off = worker.post(Cmd::KeychainDisable { caller: invoker() }, now);
+    assert_eq!(work(&rig, Cmd::Lock).await, Reply::Done);
+    assert_eq!(off.await.unwrap(), Reply::Done, "the lock cancelled the sync, not the disable");
+    assert!(!paths(dir.path(), &rig).keychain.exists() && fake(&rig).all().is_empty());
 }
 
 #[tokio::test]
@@ -557,5 +640,10 @@ async fn a_report_that_cannot_be_read_or_saved_still_leaves_the_audit_and_fails_
         [line("keychain-remove", "c1", Verdict::Confirmed, why), ("keychain-disable", None, Verdict::Failed, None)];
     assert_eq!(audited(&rig, &mut seen), lines);
     assert!(!paths(dir.path(), &rig).keychain.exists(), "the switch is off all the same");
+    assert!(fake(&rig).all().is_empty());
+    // Switch off, but the report still cannot be read: a copy of ours may be anywhere, so the Keychain is asked.
+    plant(&rig, "work/orphan", "svc.orphan");
+    assert_eq!(disable(&rig).await, Reply::Error { error: AgentError::Internal });
+    assert_eq!(audited(&rig, &mut seen)[0], line("keychain-remove", "orphan", Verdict::Confirmed, why));
     assert!(fake(&rig).all().is_empty());
 }

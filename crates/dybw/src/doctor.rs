@@ -242,9 +242,21 @@ pub(crate) fn biometric_unlock(
 /// skipped, with why (only its service and id for an AI-class caller, `names_only`). Read from the profile's files:
 /// the Keychain itself is not asked.
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn keychain_mirror(paths: &ProfilePaths, names_only: bool, r: &mut Report<'_>) -> std::io::Result<()> {
+pub(crate) fn keychain_mirror(
+    paths: &ProfilePaths,
+    uid: u32,
+    names_only: bool,
+    r: &mut Report<'_>,
+) -> std::io::Result<()> {
     use dybw_agent::keychain;
-    let on = keychain::enabled(&paths.keychain);
+    let on = match keychain::switch(&paths.keychain, uid) {
+        Ok(on) => on,
+        Err(why) => {
+            let note = format!("{}: {why}; the switch counts as off until it is fixed", paths.keychain.display());
+            r.problem("keychain switch", &note)?;
+            false
+        }
+    };
     let report = match keychain::read(&paths.keychain_report) {
         Ok(report) => report,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => keychain::Report::default(),
@@ -260,7 +272,9 @@ pub(crate) fn keychain_mirror(paths: &ProfilePaths, names_only: bool, r: &mut Re
         }
     }
     for skip in &report.skipped {
-        let what = format!("{} (item {})", skip.service.as_deref().unwrap_or("no service"), skip.item);
+        let service = skip.service.as_deref().unwrap_or("no service");
+        let what =
+            if skip.item.is_empty() { "the Keychain".to_owned() } else { format!("{service} (item {})", skip.item) };
         let note = if names_only { what } else { format!("{what}: {}", skip.reason) };
         r.line("warning", "keychain skipped", &note)?;
     }
@@ -300,7 +314,7 @@ fn profile_checks(
         let file = ProfilePaths::with(home, &profile).unlock.join("biometric");
         let touch = config.touch_id_confirm().unwrap_or(true);
         biometric_unlock(&file, dybw_peer::enclave::available(), touch, r)?;
-        keychain_mirror(&ProfilePaths::with(home, &profile), ai, r)?;
+        keychain_mirror(&ProfilePaths::with(home, &profile), env.uid, ai, r)?;
     }
     #[cfg(target_os = "linux")]
     {

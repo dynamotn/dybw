@@ -20,10 +20,11 @@
 //!   Keychain itself is therefore overwritten only when the vault item changes.
 //!
 //! Two files under the profile's state directory: the switch (`keychain`), which only `enable`, `disable`, a new
-//! login and a purge write, and the report (`keychain.json`), which only the mirror and the removals write. The
+//! login and a purge write, and the report (`keychain-report.json`), which only the mirror and the removals write. The
 //! value never reaches a file, a log line or the audit.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use dybw_core::crypto::MarkScheme;
@@ -36,6 +37,7 @@ use dybw_native::fsutil::write_private;
 use dybw_peer::keychain::{AppPath, Entry, Error, Item, Keychain, Written};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::caller::Caller;
 use crate::policy::{Audit, AuditEvent, KeychainAudit, Verdict};
@@ -54,9 +56,29 @@ fn service(id: &str) -> Result<(), IdProblem> {
     if id.contains('\0') { Err(IdProblem::Invalid) } else { Ok(()) }
 }
 
-/// Whether the device switch is on: its file is a regular file. A link, a directory or nothing reads as off.
-pub fn enabled(switch: &Path) -> bool {
-    std::fs::symlink_metadata(switch).is_ok_and(|m| m.is_file())
+/// The device switch: on while its file is a regular file of `uid` that others cannot touch (as `policy.json` is
+/// trusted), off when there is none, and an error saying why for anything else, which counts as off.
+pub fn switch(path: &Path, uid: u32) -> Result<bool, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    if !meta.is_file() {
+        return Err("it is not a regular file".into());
+    }
+    if meta.uid() != uid {
+        return Err("it is owned by another user".into());
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err("it must not be accessible to others (chmod 600)".into());
+    }
+    Ok(true)
+}
+
+/// Whether the device switch is on ([`switch`]).
+pub fn enabled(path: &Path, uid: u32) -> bool {
+    switch(path, uid) == Ok(true)
 }
 
 /// Turn the device switch on (a 0600 file) or off (no file).
@@ -91,6 +113,9 @@ pub struct Mirrored {
     /// The `keychain:app` paths left out, with why.
     #[serde(default)]
     pub dropped: Vec<String>,
+    /// Apps the Keychain would not trust, left out of `apps`: asked for again only when the app list changes.
+    #[serde(default)]
+    pub refused: Vec<String>,
     /// The core's keyed mark of the value (data model §10): tells a changed value without keeping it.
     pub(crate) mark: [u8; 32],
 }
@@ -140,16 +165,17 @@ pub struct Listing {
     pub report: Report,
 }
 
-pub(crate) fn listing(switch: &Path, report_file: &Path, names_only: bool) -> Listing {
+pub(crate) fn listing(switch: &Path, report_file: &Path, names_only: bool, uid: u32) -> Listing {
     let mut report = load(report_file);
     if names_only {
         for copy in report.copies.values_mut() {
             copy.account.clear();
             copy.apps.clear();
             copy.dropped.clear();
+            copy.refused.clear();
         }
     }
-    Listing { enabled: enabled(switch), report }
+    Listing { enabled: enabled(switch, uid), report }
 }
 
 /// One copy to write, made from a marked item: `item.id` is the port's id, `<profile>/<cipher id>`.
@@ -167,14 +193,20 @@ pub(crate) fn prefix(profile: &str) -> String {
 
 /// This profile's copies as the Keychain lists them, by cipher id. Another profile's are foreign to it.
 fn ours(listed: Vec<Entry>, prefix: &str) -> Copies {
-    let copy =
-        |e: Entry| Mirrored { service: e.service, account: e.account, apps: vec![], dropped: vec![], mark: [0; 32] };
+    let copy = |e: Entry| Mirrored {
+        service: e.service,
+        account: e.account,
+        apps: vec![],
+        dropped: vec![],
+        refused: vec![],
+        mark: [0; 32],
+    };
     listed.into_iter().filter_map(|e| Some((e.id.strip_prefix(prefix)?.to_owned(), copy(e)))).collect()
 }
 
-fn unreadable(e: Error) -> Event {
-    let skip = Skip { item: String::new(), service: None, reason: format!("the Keychain cannot be read: {e}") };
-    Event { item: None, ..Event::skip(&skip) }
+/// A Keychain that cannot be listed, as a skip of no item: kept in the report, so a repeat is not audited again.
+fn unreadable(e: Error) -> Skip {
+    Skip { item: String::new(), service: None, reason: format!("the Keychain cannot be read: {e}") }
 }
 
 /// What one run has to do, read from the unlocked vault before any Keychain call.
@@ -243,21 +275,48 @@ fn want(m: MarkedItem, keys: &Keys, prefix: &str) -> Result<Wanted, Skip> {
     apps.sort();
     apps.dedup();
     let shown = apps.iter().map(|a| a.as_path().to_string_lossy().into_owned()).collect();
-    let copy = Mirrored { service: m.id.clone(), account: account.clone(), apps: shown, dropped, mark: m.mark };
+    let copy = Mirrored {
+        service: m.id.clone(),
+        account: account.clone(),
+        apps: shown,
+        dropped,
+        refused: vec![],
+        mark: m.mark,
+    };
     let MarkedItem { cipher_id, id, value, .. } = m;
     let item = Item { id: format!("{prefix}{cipher_id}"), service: id, account, value, apps };
     Ok(Wanted { cipher: cipher_id, item, copy })
 }
 
-/// Whether the value is a TOTP seed: an `otpauth://` URI, or the item's own TOTP key.
+/// Whether the value is a TOTP seed: an `otpauth://` or `steam://` URI, or the item's own TOTP key however it is
+/// written ([`seed`]).
 fn totp_seed(m: &MarkedItem, keys: &Keys) -> bool {
-    let value = m.value.trim_ascii();
-    if value.get(..10).is_some_and(|p| p.eq_ignore_ascii_case(b"otpauth://")) {
+    let Ok(text) = std::str::from_utf8(&m.value) else { return false };
+    let scheme = |p: &str| text.trim().get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+    if scheme("otpauth://") || scheme("steam://") {
         return true;
     }
-    let own =
-        |data: &Data| matches!(data, Data::Login(l) if l.totp.as_deref().is_some_and(|t| t.trim().as_bytes() == value));
-    crate::read::open_with(&m.cipher, &keys.user, &keys.orgs).is_ok_and(|item| own(&item.data))
+    let mine = seed(text);
+    let own = |data: &Data| matches!(data, Data::Login(l) if l.totp.as_deref().is_some_and(|t| seed(t) == mine));
+    !mine.is_empty() && crate::read::open_with(&m.cipher, &keys.user, &keys.orgs).is_ok_and(|item| own(&item.data))
+}
+
+/// A TOTP secret however it is written: the `secret=` of an `otpauth://` URI, what follows `steam://`, or the text
+/// itself; then without spaces or `=` padding, in upper case (base32 is case-blind).
+fn seed(text: &str) -> Zeroizing<String> {
+    let text = text.trim();
+    let scheme = |p: &str| text.get(..p.len()).filter(|h| h.eq_ignore_ascii_case(p)).map(|_| p.len());
+    let body = if let Some(n) = scheme("otpauth://") {
+        let query = text.get(n..).unwrap_or_default().split_once('?').map_or("", |(_, q)| q);
+        query.split('&').find_map(|kv| kv.strip_prefix("secret=")).unwrap_or_default()
+    } else if let Some(n) = scheme("steam://") {
+        text.get(n..).unwrap_or_default()
+    } else {
+        text
+    };
+    let mut seed: String = body.chars().filter(|c| !c.is_whitespace() && *c != '=').collect();
+    seed.make_ascii_uppercase();
+    Zeroizing::new(seed)
 }
 
 /// One line of the audit and the log.
@@ -281,13 +340,15 @@ impl Event {
         Event { op, item: Some(item.to_owned()), verdict, detail }
     }
 
+    /// A skip; one of no item (the Keychain itself) has no item id.
     fn skip(skip: &Skip) -> Self {
         let detail = KeychainAudit {
             service: skip.service.clone(),
             reason: Some(skip.reason.clone()),
             ..KeychainAudit::default()
         };
-        Event { op: "keychain-skip", item: Some(skip.item.clone()), verdict: Verdict::Denied, detail }
+        let item = Some(skip.item.clone()).filter(|i| !i.is_empty());
+        Event { op: "keychain-skip", item, verdict: Verdict::Denied, detail }
     }
 }
 
@@ -336,7 +397,14 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> (Report
     let Plan { wanted, mut skipped, held, ciphers, prefix } = plan;
     let listed = match kc.list_ours() {
         Ok(listed) => ours(listed, &prefix),
-        Err(e) => return (last.clone(), vec![unreadable(e)]),
+        Err(e) => {
+            let skip = unreadable(e);
+            let events = (!last.skipped.contains(&skip)).then(|| Event::skip(&skip)).into_iter().collect();
+            let mut report = last.clone();
+            report.skipped.retain(|s| !s.item.is_empty());
+            report.skipped.push(skip);
+            return (report, events);
+        }
     };
     let (mut copies, mut events) = (Copies::new(), Vec::new());
     let ids: BTreeSet<&str> = wanted.iter().map(|w| w.cipher.as_str()).collect();
@@ -354,7 +422,7 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> (Report
     }
     for Wanted { cipher, item, copy } in wanted {
         let there = listed.get(&cipher).is_some_and(|l| l.service == copy.service && l.account == copy.account);
-        if there && last.copies.get(&cipher) == Some(&copy) {
+        if there && last.copies.get(&cipher).is_some_and(|last| same(last, &copy)) {
             if kc.count(&copy.service, &copy.account).is_ok_and(|n| n > 1) {
                 let why = "another Keychain item came to share its service and account; its copy is kept";
                 skipped.push(Skip::new(&cipher, Some(&copy.service), why));
@@ -370,10 +438,12 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> (Report
                     Written::Replaced => "keychain-replace",
                 };
                 let mut event = Event::on(op, &cipher, &copy, Verdict::Confirmed, None);
-                let refused =
-                    done.dropped.iter().map(|a| format!("{} (the Keychain refused it)", a.as_path().display()));
-                event.detail.dropped.extend(refused);
+                let refused: Vec<String> = done.dropped.iter().map(|a| a.as_path().display().to_string()).collect();
+                event.detail.dropped.extend(refused.iter().map(|a| format!("{a} (the Keychain refused it)")));
                 events.push(event);
+                let mut copy = copy;
+                copy.apps.retain(|a| !refused.contains(a));
+                copy.refused = refused;
                 copies.insert(cipher, copy);
             }
             Err(lost @ Error::LostCopy(_)) => {
@@ -390,12 +460,20 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> (Report
     (Report { copies, skipped }, events)
 }
 
+/// Whether the copy `last` made is what `want` asks for: the apps the Keychain refused count as asked for, so they do
+/// not force a replace at every run.
+fn same(last: &Mirrored, want: &Mirrored) -> bool {
+    let mut apps = [last.apps.as_slice(), last.refused.as_slice()].concat();
+    apps.sort();
+    Mirrored { apps, refused: Vec::new(), ..last.clone() } == *want
+}
+
 /// A mirror run of `plan` (`None`: the profile was locked), for the Keychain lock's thread. The switch is read again
 /// there: a removal may have turned it off, and queued its own job, while this one waited for the lock.
-pub(crate) fn job(plan: Option<Plan>, switch: PathBuf) -> impl FnOnce(&dyn Keychain, &Report) -> Done {
+pub(crate) fn job(plan: Option<Plan>, switch: PathBuf, uid: u32) -> impl FnOnce(&dyn Keychain, &Report) -> Done {
     move |kc, last| {
         let (report, events) = match plan {
-            Some(plan) if enabled(&switch) => reconcile(kc, plan, last),
+            Some(plan) if enabled(&switch, uid) => reconcile(kc, plan, last),
             _ => (last.clone(), Vec::new()),
         };
         (report, events, true)
@@ -407,22 +485,23 @@ pub(crate) type Done = (Report, Vec<Event>, bool);
 
 /// Delete every copy of `profile` (`disable`, a new login, a purge): those in the report and any other the Keychain
 /// lists under its prefix. A copy the Keychain will not delete stays in the report, so the next removal tries again.
-/// Nothing is asked of the Keychain when the switch was off (`was_on`) and the report lists no copy: no run made one
-/// since. The last value is false when the Keychain could not be listed (which copies there are is unknown).
+/// Nothing is asked of the Keychain when `quiet` (the switch was off and the report could be read, or there is none)
+/// and the report lists no copy: no run made one since. The last value is false when the Keychain could not be listed
+/// (which copies there are is unknown).
 pub(crate) fn clear(
     kc: &dyn Keychain,
     last: &Report,
     why: &str,
     profile: &str,
-    was_on: bool,
+    quiet: bool,
 ) -> (Report, Vec<Event>, bool) {
-    if !was_on && last.copies.is_empty() {
+    if quiet && last.copies.is_empty() {
         return (last.clone(), Vec::new(), true);
     }
     let prefix = prefix(profile);
     let listed = match kc.list_ours() {
         Ok(listed) => ours(listed, &prefix),
-        Err(e) => return (last.clone(), vec![unreadable(e)], false),
+        Err(e) => return (last.clone(), vec![Event::skip(&unreadable(e))], false),
     };
     let (mut copies, mut events) = (Copies::new(), Vec::new());
     for copy in &known(last, &listed) {

@@ -49,12 +49,17 @@ async fn run<H: Host>(
 /// One mirror run, after an unlock or a sync: nothing at all, not even a scan, while the switch is off.
 pub(super) async fn mirror<H: Host>(shared: &Shared, host: &H, ctx: &Ctx) -> Reply {
     let _one = shared.mirror.lock().await;
-    let switch = ctx.paths.keychain.clone();
-    if !keychain::enabled(&switch) {
-        return Reply::Done;
+    let (switch, uid) = (ctx.paths.keychain.clone(), ctx.user.uid);
+    match keychain::switch(&switch, uid) {
+        Ok(true) => {}
+        Ok(false) => return Reply::Done,
+        Err(why) => {
+            tracing::warn!(profile = %ctx.profile.name, "the Keychain mirror's switch is not trusted, so it is off: {why}");
+            return Reply::Done;
+        }
     }
     let plan = shared.state.borrow_mut().slot.as_mut().map(|s| keychain::plan(&mut s.vault, &ctx.profile.name));
-    run(shared, host, ctx, the_agent(), keychain::job(plan, switch)).await;
+    run(shared, host, ctx, the_agent(), keychain::job(plan, switch, uid)).await;
     Reply::Done
 }
 
@@ -68,7 +73,7 @@ pub(super) async fn clear<H: Host>(
     caller: &Caller,
     why: &'static str,
 ) -> std::io::Result<()> {
-    let was_on = keychain::enabled(&ctx.paths.keychain);
+    let was_on = keychain::enabled(&ctx.paths.keychain, ctx.user.uid);
     let off = keychain::set_switch(&ctx.paths.keychain, false).inspect_err(|e| {
         tracing::warn!(profile = %ctx.profile.name, "the Keychain mirror's switch was not removed: {}", e.kind());
     });
@@ -79,11 +84,18 @@ pub(super) async fn clear<H: Host>(
     let listed = listed.inspect_err(|e| {
         tracing::warn!(profile = %ctx.profile.name, "the Keychain copies are not known, none was removed: {e}");
     });
-    let profile = ctx.profile.name.clone();
-    let job = move |kc: &dyn Keychain, last: &Report| keychain::clear(kc, last, why, &profile, was_on);
+    let (profile, quiet) = (ctx.profile.name.clone(), !was_on && listed.is_ok());
+    let job = move |kc: &dyn Keychain, last: &Report| keychain::clear(kc, last, why, &profile, quiet);
     let known = run(shared, host, ctx, caller.clone(), job).await;
     let known = if known { Ok(()) } else { Err(std::io::Error::other("the Keychain cannot be read")) };
     off.and(listed).and(known)
+}
+
+/// [`clear`] for a new login or a purge, which go on whatever it says: a failure is audited (`keychain-clear`).
+pub(super) async fn clear_for<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, caller: &Caller, why: &'static str) {
+    if clear(shared, host, ctx, caller, why).await.is_err() {
+        audit(ctx, caller, "keychain-clear", Verdict::Failed);
+    }
 }
 
 fn audit(ctx: &Ctx, caller: &Caller, op: &'static str, verdict: Verdict) {
@@ -141,7 +153,7 @@ pub(super) async fn disable<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, calle
 
 /// `dybw keychain list`: the switch and what was mirrored; `names_only` for an AI-class caller.
 pub(super) fn list(ctx: &Ctx, names_only: bool) -> Listing {
-    keychain::listing(&ctx.paths.keychain, &ctx.paths.keychain_report, names_only)
+    keychain::listing(&ctx.paths.keychain, &ctx.paths.keychain_report, names_only, ctx.user.uid)
 }
 
 #[cfg(test)]
