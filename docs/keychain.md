@@ -56,9 +56,13 @@ dybw keychain disable
 ```
 
 `disable` removes the switch, then deletes every copy the profile made: the copies its report lists, and any other
-copy found in the Keychain under the profile's label. A lock does not cancel it. If the Keychain refuses to delete a
-copy, or cannot be listed, `disable` still turns the switch off, exits with code 1, and keeps the copies it could not
-delete in its report. Run it again to retry.
+copy found in the Keychain under the profile's label. A lock does not cancel it.
+
+- A copy the Keychain refuses to delete stays in the report (audited `keychain-remove` Failed), and `disable` still
+  exits with code 0. `dybw doctor` then shows `off, but N copies were not removed`. Run `disable` again to retry.
+- When the switch file cannot be removed, the Keychain cannot be listed, or the report cannot be written, `disable`
+  exits with code 1 (`dybw: internal agent error`; the agent log says which). The copies are still deleted where the
+  Keychain allows it, and the switch is off unless its own file was the problem. Run it again to retry.
 
 A successful new `dybw login`, and a purge (`rbw purge`), do the same as `disable`: every copy goes and the switch is
 turned off. A new account session must be enabled again.
@@ -195,7 +199,7 @@ Keychain's own and are not logged.
 | `keychain-enable` | Confirmed, Denied, Failed | `dybw keychain enable` |
 | `keychain-disable` | Confirmed, Denied, Failed | `dybw keychain disable` |
 | `keychain-clear` | Failed | The removal at a new login or purge did not finish |
-| `keychain-list` | Listed | `dybw keychain list` by an AI-class or unidentified caller |
+| `keychain-list` | Listed, Failed | `dybw keychain list` by an AI-class or unidentified caller |
 
 Lines written by a mirror run name the agent itself as the caller. Lines written by a removal name the program that
 asked for it.
@@ -242,6 +246,9 @@ must never be synced:
   copy. A rebuilt or newly installed agent may not count as the same program, so an update can prompt or be refused.
   This is not yet confirmed on a real Keychain. Allow it in the prompt, or run `dybw keychain disable` and then
   `enable` to write fresh copies.
+- **`doctor` says `off, but N copies were not removed`.** The Keychain refused to delete some copies at the last
+  `disable`, login or purge. Run `dybw keychain disable` again, or delete them by hand in Keychain Access (their
+  label starts with `dybw:<profile>/`).
 - **Two Macs, one vault.** Each Mac mirrors only after its own `enable`. Marking an item on one Mac copies nothing on a
   Mac where the mirror is off.
 
