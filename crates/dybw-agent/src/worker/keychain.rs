@@ -35,7 +35,9 @@ async fn run<H: Host>(
         let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
         let (last, unreadable) = keychain::load_checked(&file);
         let (next, events, known) = job(&*kc, &last);
-        let saved = (next == last && !unreadable) || {
+        // An unreadable report is written again only once the Keychain was listed: written as empty before that, it
+        // would make the next removal skip a Keychain that still holds copies.
+        let saved = (next == last && !(unreadable && known)) || {
             let saved = keychain::save(&file, &next);
             if let Err(e) = &saved {
                 tracing::warn!(profile, "the Keychain mirror's report was not saved: {}", e.kind());

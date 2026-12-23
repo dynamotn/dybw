@@ -658,6 +658,10 @@ async fn a_report_that_does_not_parse_is_written_again_by_a_removal() {
     let file = paths(dir.path(), &rig).keychain_report;
     std::fs::write(&file, "not a report").unwrap();
     plant(&rig, "work/orphan", "svc.orphan");
+    // A Keychain that cannot be listed meanwhile: the report is left as it is, so the next disable still asks.
+    fake(&rig).fail_next(Error::Denied);
+    assert_eq!(disable(&rig).await, Reply::Error { error: AgentError::Internal });
+    assert!(crate::keychain::read(&file).is_err(), "not replaced by an empty report");
     // The copies are found by their label, and the report is written again: the disable succeeds, and so do the next.
     assert_eq!(disable(&rig).await, Reply::Done);
     assert!(fake(&rig).all().is_empty());
