@@ -4,8 +4,9 @@
 //! systems answer [`Error::Unavailable`]. [`Fake`] (tests and the `fake` feature) keeps them in memory.
 //!
 //! Every copy carries the label `dybw:<item id>` (made here from the vault item id, never by the caller) and the
-//! generic attribute `dybw`. The port only replaces or deletes items carrying both; an item with the same service
-//! and account that is not that item's copy is refused with [`Error::Duplicate`]. No call ever reads a value back.
+//! generic attribute `dybw`. The port only updates, replaces or deletes items carrying both; an item with the same
+//! service and account that is not that item's copy is refused with [`Error::Duplicate`]. No call ever reads a value
+//! back.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -42,12 +43,19 @@ pub enum Error {
     /// No copy of this vault item.
     #[error("no such Keychain item")]
     NotFound,
-    /// Any other `OSStatus`.
+    /// The old copy was deleted to change its access list, then adding the new one failed with this `OSStatus`:
+    /// the vault item has no copy now (audit it).
+    #[error("the old Keychain copy was removed and the new one could not be added (OSStatus {0})")]
+    LostCopy(i32),
+    /// Any other `OSStatus` (-50, errSecParam, also for an id, service or account refused before any call).
     #[error("the Keychain call failed (OSStatus {0})")]
     Other(i32),
 }
 
-/// Why a `keychain:app` path is refused (the item is then mirrored with no trusted app, ADR 0026).
+/// Refused before any call: see [`writable`].
+const INVALID: Error = Error::Other(-50);
+
+/// Why a `keychain:app` path is refused (the item is then mirrored without that app, ADR 0026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InvalidApp {
     #[error("not an absolute path")]
@@ -58,22 +66,20 @@ pub enum InvalidApp {
     NotBundle,
 }
 
-/// An app allowed to read a copy without a prompt: an existing `.app` bundle directory, by its resolved path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An app allowed to read a copy without a prompt: an existing `.app` bundle, by its resolved path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AppPath(PathBuf);
 
 impl AppPath {
-    /// Accepts an absolute path to an existing directory named `*.app`, after resolving symlinks.
+    /// Accepts an absolute path to an existing directory named `*.app` holding `Contents/Info.plist`, after resolving
+    /// symlinks.
     pub fn new(path: &Path) -> Result<Self, InvalidApp> {
         if !path.is_absolute() {
             return Err(InvalidApp::Relative);
         }
         let real = path.canonicalize().map_err(|_| InvalidApp::Missing)?;
-        if real.is_dir() && real.extension().is_some_and(|e| e == "app") {
-            Ok(Self(real))
-        } else {
-            Err(InvalidApp::NotBundle)
-        }
+        let named = real.extension().is_some_and(|e| e == "app");
+        if named && real.join("Contents/Info.plist").is_file() { Ok(Self(real)) } else { Err(InvalidApp::NotBundle) }
     }
 
     pub fn as_path(&self) -> &Path {
@@ -104,6 +110,25 @@ impl fmt::Debug for Item {
     }
 }
 
+/// How [`Keychain::upsert`] wrote the copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Written {
+    /// There was no copy.
+    Added,
+    /// The copy trusted the same apps: its service, account and value were changed in place.
+    Updated,
+    /// The app list changed: the old copy was deleted and a new one added.
+    Replaced,
+}
+
+/// What [`Keychain::upsert`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upserted {
+    pub written: Written,
+    /// Apps the Keychain would not trust: the copy was written without them (ADR 0026), to be reported.
+    pub dropped: Vec<AppPath>,
+}
+
 /// A copy the mirror made, as the Keychain lists it (never its value).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -116,17 +141,21 @@ pub struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Owner {
     Absent,
-    /// The copy of this vault item.
+    /// The copy of this vault item, and nothing else.
     Ours(String),
-    /// An item the mirror did not make.
+    /// Only items the mirror did not make.
     Foreign,
+    /// Copies of ours (these vault items) sharing it with another item: a foreign twin, or another copy.
+    Mixed(Vec<String>),
 }
 
 /// The Keychain as the mirror sees it.
 pub trait Keychain: Send + Sync {
-    /// Writes `item`'s copy: replaces the existing copy of `item.id` (wherever its service and account were), with a
-    /// fresh access list. [`Error::Duplicate`] when another item holds the service and account.
-    fn upsert(&self, item: &Item) -> Result<(), Error>;
+    /// Writes `item`'s copy, wherever its old service and account were: in place when it trusts the same apps,
+    /// otherwise replaced (an access list cannot be changed in place). [`Error::Duplicate`] when another item holds
+    /// the service and account (nothing is touched); [`Error::LostCopy`] when the replace deleted the old copy and
+    /// could not add the new one.
+    fn upsert(&self, item: &Item) -> Result<Upserted, Error>;
 
     /// Deletes the copy of vault item `id`; [`Error::NotFound`] when there is none.
     fn delete(&self, id: &str) -> Result<(), Error>;
@@ -134,20 +163,24 @@ pub trait Keychain: Send + Sync {
     /// Every copy the mirror made.
     fn list_ours(&self) -> Result<Vec<Entry>, Error>;
 
-    /// Whether any item, ours or not, has this service and account.
-    fn exists(&self, service: &str, account: &str) -> Result<bool, Error>;
+    /// How many items, ours or not, have this service and account.
+    fn count(&self, service: &str, account: &str) -> Result<usize, Error>;
 
     fn owner(&self, service: &str, account: &str) -> Result<Owner, Error> {
-        let ours = self.list_ours()?.into_iter().find(|e| e.service == service && e.account == account);
-        match ours {
-            Some(entry) => Ok(Owner::Ours(entry.id)),
-            None => self.exists(service, account).map(not_ours),
-        }
+        let ours = self.list_ours()?.into_iter().filter(|e| e.service == service && e.account == account);
+        let ours: Vec<String> = ours.map(|e| e.id).collect();
+        self.count(service, account).map(|holders| owner_of(ours, holders))
     }
 }
 
-fn not_ours(exists: bool) -> Owner {
-    if exists { Owner::Foreign } else { Owner::Absent }
+fn owner_of(mut ours: Vec<String>, holders: usize) -> Owner {
+    match (ours.len(), holders) {
+        (0, 0) => Owner::Absent,
+        (0, _) => Owner::Foreign,
+        // At most one holder: a copy that vanished between the two calls still reads as ours.
+        (1, 0 | 1) => ours.pop().map_or(Owner::Absent, Owner::Ours),
+        _ => Owner::Mixed(ours),
+    }
 }
 
 /// The login Keychain (macOS); [`Error::Unavailable`] elsewhere.
@@ -155,12 +188,13 @@ fn not_ours(exists: bool) -> Owner {
 pub struct System;
 
 impl Keychain for System {
-    fn upsert(&self, item: &Item) -> Result<(), Error> {
-        listable(item)?;
-        sys::upsert(&label(&item.id), item, &apps_buffer(&item.apps))
+    fn upsert(&self, item: &Item) -> Result<Upserted, Error> {
+        writable(item)?;
+        sys::upsert(&label(&item.id), item, &sorted(&item.apps))
     }
 
     fn delete(&self, id: &str) -> Result<(), Error> {
+        valid_id(id)?;
         sys::delete(&label(id))
     }
 
@@ -168,29 +202,66 @@ impl Keychain for System {
         sys::list()
     }
 
-    fn exists(&self, service: &str, account: &str) -> Result<bool, Error> {
-        sys::exists(service, account)
+    fn count(&self, service: &str, account: &str) -> Result<usize, Error> {
+        sys::count(service, account)
     }
 }
 
-/// The shim lists copies NUL-separated: a NUL in the id, service or account would make a copy `list_ours` cannot
-/// see (nor `disable` remove), so none is written (errSecParam).
-fn listable(item: &Item) -> Result<(), Error> {
-    let fields = [&item.id, &item.service, &item.account];
-    if fields.iter().any(|f| f.contains('\0')) { Err(Error::Other(-50)) } else { Ok(()) }
+/// Refused before any call: an invalid id ([`valid_id`]) or an empty service, and a NUL in the service or account.
+/// The shim lists copies NUL-separated: such a copy would be one `list_ours` cannot see (nor `disable` remove).
+fn writable(item: &Item) -> Result<(), Error> {
+    valid_id(&item.id)?;
+    let nul = item.service.contains('\0') || item.account.contains('\0');
+    if item.service.is_empty() || nul { Err(INVALID) } else { Ok(()) }
+}
+
+/// A vault item id is non-empty printable ASCII (no space): the label stays one plain token.
+fn valid_id(id: &str) -> Result<(), Error> {
+    if !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()) { Ok(()) } else { Err(INVALID) }
 }
 
 fn label(id: &str) -> String {
     format!("{LABEL_PREFIX}{id}")
 }
 
+/// The apps in a fixed order, once each: the shim tags a copy with a hash of them, in this order.
+fn sorted(apps: &[AppPath]) -> Vec<AppPath> {
+    let mut apps = apps.to_vec();
+    apps.sort();
+    apps.dedup();
+    apps
+}
+
 /// The app paths for the shim: each one's bytes followed by a NUL (a resolved path holds none).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn apps_buffer(apps: &[AppPath]) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     apps.iter().flat_map(|a| a.0.as_os_str().as_bytes().iter().copied().chain([0])).collect()
 }
 
-/// The shim's list: `label NUL service NUL account NUL` per copy. Anything else is dropped.
+/// The shim's `outcome` codes; anything else (0) is an add.
+const UPDATED: i32 = 1;
+const REPLACED: i32 = 2;
+const LOST: i32 = 3;
+
+/// The shim's answer to an upsert: its status, its `outcome`, and one `dropped` flag per app of `apps` (in order).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn upserted(status: i32, outcome: i32, dropped: &[u8], apps: &[AppPath]) -> Result<Upserted, Error> {
+    if status != 0 && outcome == LOST {
+        return Err(Error::LostCopy(status));
+    }
+    check(status)?;
+    let written = match outcome {
+        UPDATED => Written::Updated,
+        REPLACED => Written::Replaced,
+        _ => Written::Added,
+    };
+    let dropped = apps.iter().zip(dropped).filter(|&(_, &flag)| flag != 0).map(|(app, _)| app.clone()).collect();
+    Ok(Upserted { written, dropped })
+}
+
+/// The shim's list: `label NUL service NUL account NUL` per copy. Anything else is dropped, and so is a copy whose
+/// id [`valid_id`] refuses (it could not be deleted either).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_list(raw: &[u8]) -> Vec<Entry> {
     let fields: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
@@ -199,8 +270,9 @@ fn parse_list(raw: &[u8]) -> Vec<Entry> {
 
 fn entry([label, service, account]: &[&[u8]; 3]) -> Option<Entry> {
     let text = |f: &[u8]| std::str::from_utf8(f).ok().map(str::to_owned);
-    let id = std::str::from_utf8(label).ok()?.strip_prefix(LABEL_PREFIX)?.to_owned();
-    Some(Entry { id, service: text(service)?, account: text(account)? })
+    let id = std::str::from_utf8(label).ok()?.strip_prefix(LABEL_PREFIX)?;
+    valid_id(id).ok()?;
+    Some(Entry { id: id.to_owned(), service: text(service)?, account: text(account)? })
 }
 
 /// The shim returns the `OSStatus` it saw.
@@ -221,9 +293,9 @@ fn check(status: i32) -> Result<(), Error> {
 
 #[cfg(not(target_os = "macos"))]
 mod sys {
-    use super::{Error, Item};
+    use super::{AppPath, Error, Item, Upserted};
 
-    pub(super) fn upsert(_label: &str, _item: &Item, _apps: &[u8]) -> Result<(), Error> {
+    pub(super) fn upsert(_label: &str, _item: &Item, _apps: &[AppPath]) -> Result<Upserted, Error> {
         Err(Error::Unavailable)
     }
 
@@ -235,15 +307,27 @@ mod sys {
         Err(Error::Unavailable)
     }
 
-    pub(super) fn exists(_service: &str, _account: &str) -> Result<bool, Error> {
+    pub(super) fn count(_service: &str, _account: &str) -> Result<usize, Error> {
         Err(Error::Unavailable)
     }
+}
+
+/// An `.app` bundle the port accepts, in `dir`.
+#[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests")]
+fn bundle(dir: &Path, name: &str) -> AppPath {
+    let app = dir.join(name);
+    std::fs::create_dir_all(app.join("Contents")).unwrap();
+    std::fs::write(app.join("Contents/Info.plist"), b"").unwrap();
+    AppPath::new(&app).unwrap()
 }
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    const ADDED: i32 = 0;
 
     #[test]
     fn statuses_map_to_errors() {
@@ -271,15 +355,21 @@ mod tests {
     fn app_paths_must_be_existing_absolute_app_bundles() {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("Some App.app");
-        std::fs::create_dir(&app).unwrap();
+        let accepted = bundle(dir.path(), "Some App.app");
         let file = dir.path().join("File.app");
         std::fs::write(&file, b"").unwrap();
         let plain = dir.path().join("Plain");
         std::fs::create_dir(&plain).unwrap();
         let link = dir.path().join("Link.app");
         std::os::unix::fs::symlink(&plain, &link).unwrap();
+        let empty = dir.path().join("Empty.app");
+        std::fs::create_dir(&empty).unwrap();
+        let folder = dir.path().join("Folder.app");
+        std::fs::create_dir_all(folder.join("Contents/Info.plist")).unwrap();
+        let unnamed = dir.path().join("Bundle");
+        std::fs::create_dir_all(unnamed.join("Contents")).unwrap();
+        std::fs::write(unnamed.join("Contents/Info.plist"), b"").unwrap();
 
-        let accepted = AppPath::new(&app).unwrap();
         assert_eq!(accepted.as_path(), app.canonicalize().unwrap());
         assert_eq!(AppPath::new(Path::new("Some App.app")), Err(InvalidApp::Relative));
         assert_eq!(AppPath::new(&dir.path().join("Gone.app")), Err(InvalidApp::Missing));
@@ -287,33 +377,102 @@ mod tests {
         assert_eq!(AppPath::new(&plain), Err(InvalidApp::NotBundle));
         // The resolved path counts: a `.app` name pointing at a plain directory is not a bundle.
         assert_eq!(AppPath::new(&link), Err(InvalidApp::NotBundle));
+        // A bundle has a Contents/Info.plist file, and its name ends in `.app`.
+        assert_eq!(AppPath::new(&empty), Err(InvalidApp::NotBundle));
+        assert_eq!(AppPath::new(&folder), Err(InvalidApp::NotBundle));
+        assert_eq!(AppPath::new(&unnamed), Err(InvalidApp::NotBundle));
         assert_eq!(InvalidApp::NotBundle.to_string(), "not an .app bundle");
     }
 
     #[test]
     fn the_apps_buffer_ends_every_path_with_a_nul() {
         let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (dir.path().join("A.app"), dir.path().join("B.app"));
-        std::fs::create_dir(&a).unwrap();
-        std::fs::create_dir(&b).unwrap();
-        let apps = [AppPath::new(&a).unwrap(), AppPath::new(&b).unwrap()];
+        let apps = [bundle(dir.path(), "A.app"), bundle(dir.path(), "B.app")];
         let expected = format!("{}\0{}\0", apps[0].as_path().display(), apps[1].as_path().display());
         assert_eq!(apps_buffer(&apps), expected.into_bytes());
         assert!(apps_buffer(&[]).is_empty());
     }
 
+    /// The shim hashes the apps in the order given: the same set must always come in the same order.
+    #[test]
+    fn apps_are_sorted_once_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (bundle(dir.path(), "A.app"), bundle(dir.path(), "B.app"));
+        assert_eq!(sorted(&[b.clone(), a.clone(), b.clone()]), [a.clone(), b.clone()]);
+        assert_eq!(sorted(&[a.clone(), b.clone()]), sorted(&[b, a]));
+    }
+
+    #[test]
+    fn the_shims_outcome_says_how_the_copy_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let apps = [bundle(dir.path(), "A.app"), bundle(dir.path(), "B.app")];
+        let written = |written, dropped| Ok(Upserted { written, dropped });
+        assert_eq!(upserted(0, ADDED, &[0, 0], &apps), written(Written::Added, vec![]));
+        assert_eq!(upserted(0, UPDATED, &[0, 0], &apps), written(Written::Updated, vec![]));
+        // Each flag names the app at the same place in the sorted list.
+        assert_eq!(upserted(0, REPLACED, &[0, 1], &apps), written(Written::Replaced, vec![apps[1].clone()]));
+        assert_eq!(upserted(0, ADDED, &[1, 1], &apps), written(Written::Added, apps.to_vec()));
+        // Deleted, then the add failed: the cause travels with LostCopy.
+        assert_eq!(upserted(-25293, LOST, &[0, 0], &apps), Err(Error::LostCopy(-25293)));
+        // Any other failure left the old copy (or there was none).
+        assert_eq!(upserted(-25299, ADDED, &[0, 0], &apps), Err(Error::Duplicate));
+        assert_eq!(upserted(-25293, UPDATED, &[0, 0], &apps), Err(Error::Denied));
+        assert_eq!(upserted(-25293, REPLACED, &[0, 0], &apps), Err(Error::Denied));
+        assert_eq!(
+            Error::LostCopy(-25293).to_string(),
+            "the old Keychain copy was removed and the new one could not be added (OSStatus -25293)"
+        );
+    }
+
+    #[test]
+    fn ids_and_services_are_checked_before_any_call() {
+        for id in ["0a1b-2c", "x", "a:b/c"] {
+            assert_eq!(valid_id(id), Ok(()), "{id}");
+        }
+        for id in ["", "a b", "a\tb", "é", "a\0b", "a\u{7f}"] {
+            assert_eq!(valid_id(id), Err(Error::Other(-50)), "{id:?}");
+        }
+        let item = |id: &str, service: &str, account: &str| Item {
+            id: id.into(),
+            service: service.into(),
+            account: account.into(),
+            value: Zeroizing::new(vec![1]),
+            apps: vec![],
+        };
+        assert_eq!(writable(&item("id", "svc", "me")), Ok(()));
+        assert_eq!(writable(&item("id", "svc", "")), Ok(()));
+        for refused in
+            [item("", "svc", "me"), item("id", "", "me"), item("id", "s\0vc", "me"), item("id", "svc", "m\0e")]
+        {
+            assert_eq!(writable(&refused), Err(Error::Other(-50)), "{refused:?}");
+        }
+    }
+
     #[test]
     fn the_list_keeps_only_well_formed_copies_of_ours() {
-        let raw = b"dybw:id-1\0svc\0me\0other\0svc\0me\0dybw:id-2\0s\xff\0me\0dybw:\0\0\0dybw:\xff\0s\0me\0dybw:id-4\0s\0m\xff\0dybw:id-3\0svc";
+        let raw = b"dybw:id-1\0svc\0me\0other\0svc\0me\0dybw:id-2\0s\xff\0me\0dybw:\0\0\0dybw:a b\0s\0me\0dybw:\xff\0s\0me\0dybw:id-4\0s\0m\xff\0dybw:id-5\0\0\0dybw:id-3\0svc";
         let entries = parse_list(raw);
         let entry = |id: &str, service: &str, account: &str| Entry {
             id: id.to_owned(),
             service: service.to_owned(),
             account: account.to_owned(),
         };
-        // A foreign label, a non-UTF-8 label, service or account and a truncated tail are dropped; an empty id is still a copy of ours.
-        assert_eq!(entries, [entry("id-1", "svc", "me"), entry("", "", "")]);
+        // A foreign label, a non-UTF-8 label, service or account, an id the port refuses and a truncated tail are
+        // dropped.
+        assert_eq!(entries, [entry("id-1", "svc", "me"), entry("id-5", "", "")]);
         assert!(parse_list(b"").is_empty());
+    }
+
+    #[test]
+    fn a_copy_is_ours_only_when_nothing_else_holds_it() {
+        let ids = |ids: &[&str]| ids.iter().map(|&id| id.to_owned()).collect::<Vec<_>>();
+        assert_eq!(owner_of(vec![], 0), Owner::Absent);
+        assert_eq!(owner_of(vec![], 2), Owner::Foreign);
+        assert_eq!(owner_of(ids(&["a"]), 1), Owner::Ours("a".into()));
+        assert_eq!(owner_of(ids(&["a"]), 0), Owner::Ours("a".into()));
+        // A foreign twin, or two copies of ours.
+        assert_eq!(owner_of(ids(&["a"]), 2), Owner::Mixed(ids(&["a"])));
+        assert_eq!(owner_of(ids(&["a", "b"]), 2), Owner::Mixed(ids(&["a", "b"])));
     }
 
     #[test]
@@ -356,8 +515,9 @@ mod tests {
         let unlistable = Item { account: "a\0b".into(), ..item };
         assert_eq!(System.upsert(&unlistable), Err(Error::Other(-50)));
         assert_eq!(System.delete("id"), Err(Error::Unavailable));
+        assert_eq!(System.delete(""), Err(Error::Other(-50)));
         assert_eq!(System.list_ours(), Err(Error::Unavailable));
-        assert_eq!(System.exists("s", "a"), Err(Error::Unavailable));
+        assert_eq!(System.count("s", "a"), Err(Error::Unavailable));
         assert_eq!(System.owner("s", "a"), Err(Error::Unavailable));
     }
 }

@@ -1,12 +1,12 @@
 //! An in-memory Keychain with the real port's ownership rules, for tests of the crates above this one.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use zeroize::Zeroizing;
 
-use super::{Entry, Error, Item, Keychain, listable};
+use super::{AppPath, Entry, Error, Item, Keychain, Upserted, Written, sorted, valid_id, writable};
 
 /// One item in the fake Keychain.
 #[derive(Clone, PartialEq, Eq)]
@@ -16,6 +16,7 @@ pub struct Stored {
     pub service: String,
     pub account: String,
     pub value: Zeroizing<Vec<u8>>,
+    /// The apps it trusts (sorted, without any the Keychain refused).
     pub apps: Vec<PathBuf>,
 }
 
@@ -35,10 +36,15 @@ impl fmt::Debug for Stored {
 struct State {
     items: Vec<Stored>,
     fail: Option<Error>,
+    lose: Option<i32>,
+    refused: Vec<PathBuf>,
 }
 
-/// `add_foreign` plants an item the mirror did not make, `fail_next` makes the next call fail, `stored` shows what a
-/// copy holds.
+/// Like the real port, an upsert updates a copy in place when it trusts the same apps and replaces it otherwise.
+///
+/// Knobs: `add_foreign` plants an item the mirror did not make, `fail_next` makes the next call fail,
+/// `lose_on_replace` makes the next replace lose the copy, `refuse_app` makes the Keychain drop an app; `stored` shows
+/// what a copy holds.
 #[derive(Default)]
 pub struct Fake(Mutex<State>);
 
@@ -64,8 +70,20 @@ impl Fake {
         self.state().items.push(foreign);
     }
 
+    /// The next call, of any method, fails with `error` (once).
     pub fn fail_next(&self, error: Error) {
         self.state().fail = Some(error);
+    }
+
+    /// The next upsert that replaces a copy (a changed app list) deletes it, then fails to add the new one with
+    /// `status`: [`Error::LostCopy`]. Upserts that add or update in place leave this armed.
+    pub fn lose_on_replace(&self, status: i32) {
+        self.state().lose = Some(status);
+    }
+
+    /// From now on the Keychain refuses to trust `app`: upserts write copies without it and report it dropped.
+    pub fn refuse_app(&self, app: &Path) {
+        self.state().refused.push(app.to_owned());
     }
 
     /// The copy of vault item `id`.
@@ -80,27 +98,43 @@ impl Fake {
 }
 
 impl Keychain for Fake {
-    fn upsert(&self, item: &Item) -> Result<(), Error> {
+    fn upsert(&self, item: &Item) -> Result<Upserted, Error> {
         let mut state = self.call()?;
-        listable(item)?;
+        writable(item)?;
         let mine = Some(item.id.as_str());
         if state.items.iter().any(|s| s.service == item.service && s.account == item.account && s.id.as_deref() != mine)
         {
             return Err(Error::Duplicate);
         }
-        state.items.retain(|s| s.id.as_deref() != mine);
-        state.items.push(Stored {
+        let (dropped, kept): (Vec<AppPath>, Vec<AppPath>) =
+            sorted(&item.apps).into_iter().partition(|a| state.refused.iter().any(|r| r == a.as_path()));
+        let copy = Stored {
             id: Some(item.id.clone()),
             service: item.service.clone(),
             account: item.account.clone(),
             value: item.value.clone(),
-            apps: item.apps.iter().map(|a| a.as_path().to_owned()).collect(),
-        });
-        Ok(())
+            apps: kept.iter().map(|a| a.as_path().to_owned()).collect(),
+        };
+        let old = state.items.iter_mut().find(|s| s.id.as_deref() == mine);
+        let written = match old {
+            None => Written::Added,
+            Some(old) if old.apps == copy.apps => {
+                *old = copy.clone();
+                return Ok(Upserted { written: Written::Updated, dropped });
+            }
+            Some(_) => Written::Replaced,
+        };
+        state.items.retain(|s| s.id.as_deref() != mine);
+        if let Some(status) = state.lose.take_if(|_| written == Written::Replaced) {
+            return Err(Error::LostCopy(status));
+        }
+        state.items.push(copy);
+        Ok(Upserted { written, dropped })
     }
 
     fn delete(&self, id: &str) -> Result<(), Error> {
         let mut state = self.call()?;
+        valid_id(id)?;
         let before = state.items.len();
         state.items.retain(|s| s.id.as_deref() != Some(id));
         if state.items.len() == before { Err(Error::NotFound) } else { Ok(()) }
@@ -114,15 +148,15 @@ impl Keychain for Fake {
         Ok(ours.collect())
     }
 
-    fn exists(&self, service: &str, account: &str) -> Result<bool, Error> {
-        Ok(self.call()?.items.iter().any(|s| s.service == service && s.account == account))
+    fn count(&self, service: &str, account: &str) -> Result<usize, Error> {
+        Ok(self.call()?.items.iter().filter(|s| s.service == service && s.account == account).count())
     }
 }
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
-    use super::super::{AppPath, Owner};
+    use super::super::{Owner, bundle};
     use super::*;
 
     fn item(id: &str, service: &str, value: &[u8], apps: Vec<AppPath>) -> Item {
@@ -135,31 +169,77 @@ mod tests {
         }
     }
 
+    fn written(written: Written) -> Result<Upserted, Error> {
+        Ok(Upserted { written, dropped: vec![] })
+    }
+
     #[test]
-    fn a_copy_is_added_listed_replaced_and_deleted() {
+    fn a_copy_is_added_updated_replaced_and_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("A.app")).unwrap();
-        let app = AppPath::new(&dir.path().join("A.app")).unwrap();
+        let (a, b) = (bundle(dir.path(), "A.app"), bundle(dir.path(), "B.app"));
         let keychain = Fake::default();
         assert_eq!(keychain.owner("svc", "me"), Ok(Owner::Absent));
 
-        keychain.upsert(&item("id-1", "svc", b"one", vec![app.clone()])).unwrap();
+        assert_eq!(keychain.upsert(&item("id-1", "svc", b"one", vec![b.clone(), a.clone()])), written(Written::Added));
         let stored = keychain.stored("id-1").unwrap();
-        assert_eq!((stored.value.as_slice(), stored.apps.as_slice()), (&b"one"[..], &[app.as_path().to_owned()][..]));
+        let both = vec![a.as_path().to_owned(), b.as_path().to_owned()];
+        assert_eq!((stored.value.as_slice(), &stored.apps), (&b"one"[..], &both));
         assert_eq!(keychain.owner("svc", "me"), Ok(Owner::Ours("id-1".into())));
-        assert_eq!(keychain.exists("svc", "me"), Ok(true));
+        assert_eq!(keychain.count("svc", "me"), Ok(1));
 
-        // A new value and a new service replace the copy; the old service and account are free again.
-        keychain.upsert(&item("id-1", "svc2", b"two", vec![])).unwrap();
+        // The same apps, in any order: a new value and a new service change the copy in place; the old service is free.
+        keychain.add_foreign("before", "me");
+        assert_eq!(
+            keychain.upsert(&item("id-1", "svc2", b"two", vec![a.clone(), b, a.clone()])),
+            written(Written::Updated)
+        );
         assert_eq!(keychain.owner("svc", "me"), Ok(Owner::Absent));
         let entry = Entry { id: "id-1".into(), service: "svc2".into(), account: "me".into() };
         assert_eq!(keychain.list_ours(), Ok(vec![entry]));
+        assert_eq!(keychain.all().first().and_then(|s| s.id.clone()), Some("id-1".into()), "kept its place");
         assert_eq!(keychain.stored("id-1").unwrap().value.as_slice(), b"two");
+
+        // Another app list replaces it.
+        assert_eq!(keychain.upsert(&item("id-1", "svc2", b"three", vec![a.clone()])), written(Written::Replaced));
+        let stored = keychain.stored("id-1").unwrap();
+        assert_eq!((stored.value.as_slice(), stored.apps), (&b"three"[..], vec![a.as_path().to_owned()]));
+        assert_eq!(keychain.upsert(&item("id-1", "svc2", b"four", vec![])), written(Written::Replaced));
+        assert_eq!(keychain.upsert(&item("id-1", "svc2", b"five", vec![])), written(Written::Updated));
 
         assert_eq!(keychain.delete("id-1"), Ok(()));
         assert_eq!(keychain.delete("id-1"), Err(Error::NotFound));
         assert_eq!(keychain.stored("id-1"), None);
-        assert!(keychain.all().is_empty());
+        assert_eq!(keychain.all().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_replace_can_lose_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = bundle(dir.path(), "A.app");
+        let keychain = Fake::default();
+        keychain.lose_on_replace(-25293);
+        // Adding and updating in place delete nothing, so they leave the knob armed.
+        assert_eq!(keychain.upsert(&item("id", "svc", b"one", vec![])), written(Written::Added));
+        assert_eq!(keychain.upsert(&item("id", "svc", b"two", vec![])), written(Written::Updated));
+        assert_eq!(keychain.upsert(&item("id", "svc", b"three", vec![a])), Err(Error::LostCopy(-25293)));
+        assert_eq!(keychain.stored("id"), None);
+        assert_eq!(keychain.owner("svc", "me"), Ok(Owner::Absent));
+        // Once.
+        assert_eq!(keychain.upsert(&item("id", "svc", b"four", vec![])), written(Written::Added));
+    }
+
+    #[test]
+    fn an_app_the_keychain_refuses_is_dropped_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (bundle(dir.path(), "A.app"), bundle(dir.path(), "B.app"));
+        let keychain = Fake::default();
+        keychain.refuse_app(b.as_path());
+        let upserted = keychain.upsert(&item("id", "svc", b"x", vec![b.clone(), a.clone()]));
+        assert_eq!(upserted, Ok(Upserted { written: Written::Added, dropped: vec![b.clone()] }));
+        assert_eq!(keychain.stored("id").unwrap().apps, [a.as_path().to_owned()]);
+        // The copy trusts the apps kept: the same request is an update in place.
+        let again = keychain.upsert(&item("id", "svc", b"y", vec![a, b.clone()]));
+        assert_eq!(again, Ok(Upserted { written: Written::Updated, dropped: vec![b] }));
     }
 
     #[test]
@@ -177,6 +257,18 @@ mod tests {
         assert_eq!(keychain.all().len(), 2);
     }
 
+    /// A foreign item that appears next to a copy (made by hand after the mirror ran) is a twin doctor must see.
+    #[test]
+    fn a_foreign_twin_of_a_copy_shows_as_mixed() {
+        let keychain = Fake::default();
+        keychain.upsert(&item("id-1", "svc", b"x", vec![])).unwrap();
+        keychain.add_foreign("svc", "me");
+        assert_eq!(keychain.owner("svc", "me"), Ok(Owner::Mixed(vec!["id-1".into()])));
+        assert_eq!(keychain.count("svc", "me"), Ok(2));
+        // And the copy can no longer be written there.
+        assert_eq!(keychain.upsert(&item("id-1", "svc", b"y", vec![])), Err(Error::Duplicate));
+    }
+
     #[test]
     fn a_planted_error_fails_only_the_next_call() {
         let keychain = Fake::default();
@@ -187,26 +279,31 @@ mod tests {
         keychain.fail_next(Error::Unavailable);
         assert_eq!(keychain.list_ours(), Err(Error::Unavailable));
         keychain.fail_next(Error::Other(-1));
-        assert_eq!(keychain.exists("svc", "me"), Err(Error::Other(-1)));
+        assert_eq!(keychain.count("svc", "me"), Err(Error::Other(-1)));
         keychain.fail_next(Error::Unavailable);
         assert_eq!(keychain.owner("svc", "me"), Err(Error::Unavailable));
         assert_eq!(keychain.owner("svc", "me"), Ok(Owner::Absent));
         assert!(keychain.all().is_empty());
     }
 
-    /// A NUL would hide the copy from `list_ours`, so from `disable`: refused like the real port.
+    /// Like the real port: refused before anything is touched.
     #[test]
-    fn a_nul_in_the_id_service_or_account_is_refused() {
+    fn invalid_ids_services_and_nuls_are_refused() {
         let keychain = Fake::default();
         let base = || item("id", "svc", b"x", vec![]);
-        for unlistable in [
+        for refused in [
+            Item { id: String::new(), ..base() },
+            Item { id: "a b".into(), ..base() },
             Item { id: "i\0d".into(), ..base() },
+            Item { service: String::new(), ..base() },
             Item { service: "s\0vc".into(), ..base() },
             Item { account: "m\0e".into(), ..base() },
         ] {
-            assert_eq!(keychain.upsert(&unlistable), Err(Error::Other(-50)), "{unlistable:?}");
+            assert_eq!(keychain.upsert(&refused), Err(Error::Other(-50)), "{refused:?}");
         }
         assert!(keychain.all().is_empty());
+        assert_eq!(keychain.delete(""), Err(Error::Other(-50)));
+        assert_eq!(keychain.delete("é"), Err(Error::Other(-50)));
     }
 
     #[test]
