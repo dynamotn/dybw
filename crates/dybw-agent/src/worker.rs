@@ -208,7 +208,7 @@ pub enum Cmd {
         caller: Caller,
     },
     /// `dybw keychain list`: the switch and what was mirrored, sent on `out`; with `names_only` (an AI-class caller)
-    /// no account or app of any copy.
+    /// no account or app of any copy and no skip reason.
     KeychainList {
         names_only: bool,
         out: oneshot::Sender<crate::keychain::Listing>,

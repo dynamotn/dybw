@@ -352,6 +352,18 @@ pub enum Op {
     UnlockList {
         profile: Option<String>,
     },
+    /// Turn the Keychain mirror on for the profile on this device (ADR 0026, macOS); named invokers only.
+    KeychainEnable {
+        profile: Option<String>,
+    },
+    /// Turn the Keychain mirror off for the profile on this device and delete every copy it made; named invokers only.
+    KeychainDisable {
+        profile: Option<String>,
+    },
+    /// What the Keychain mirror copied for the profile, and what it skipped: never a value.
+    KeychainList {
+        profile: Option<String>,
+    },
     StopAgent,
     /// Any op this build does not know; refused by `decode_request`, never sent.
     #[serde(other)]
@@ -382,6 +394,36 @@ pub struct ProtectorInfo {
     /// Wrong attempts left before it is dropped; `None` for an AI-class caller, which gets names only.
     #[serde(default)]
     pub attempts_left: Option<u32>,
+}
+
+/// One copy the Keychain mirror made (`dybw keychain list`): never its value. For an AI-class caller the account is
+/// empty and no app is listed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeychainCopy {
+    /// The cipher id of the vault item.
+    pub item: String,
+    pub service: String,
+    pub account: String,
+    /// The apps that read it without a prompt.
+    #[serde(default)]
+    pub apps: Vec<String>,
+    /// The `keychain:app` paths left out, with why.
+    #[serde(default)]
+    pub dropped: Vec<String>,
+    /// The apps the Keychain would not trust.
+    #[serde(default)]
+    pub refused: Vec<String>,
+}
+
+/// A marked item the Keychain mirror did not copy, or whose copy it kept as it was. For an AI-class caller the reason
+/// is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeychainSkip {
+    /// The cipher id; empty for a skip of the whole run (the Keychain could not be read).
+    pub item: String,
+    #[serde(default)]
+    pub service: Option<String>,
+    pub reason: String,
 }
 
 /// One key the SSH agent offers (`dybw ssh list`).
@@ -584,6 +626,9 @@ pub enum AgentError {
     /// `dybw unlock add/remove` named a protector this device does not offer, or the profile does not have.
     #[error("no such protector: {0} (dybw offers pin, login on Linux, and biometric on a Mac with a Secure Enclave)")]
     NoSuchProtector(String),
+    /// `dybw keychain` on a system without the macOS Keychain.
+    #[error("the Keychain mirror is macOS only (Linux apps read the vault through bwss)")]
+    MacOsOnly,
 }
 
 /// What the agent answers.
@@ -644,6 +689,14 @@ pub enum Reply {
     Protectors {
         profile: String,
         protectors: Vec<ProtectorInfo>,
+    },
+    /// `KeychainList`: whether the mirror is on for the profile on this device, its copies and its skips.
+    Keychain {
+        enabled: bool,
+        #[serde(default)]
+        copies: Vec<KeychainCopy>,
+        #[serde(default)]
+        skipped: Vec<KeychainSkip>,
     },
     Error {
         error: AgentError,
@@ -993,6 +1046,9 @@ mod tests {
             Op::UnlockAdd { profile: None, protector: s("biometric"), any: true, watch: true },
             Op::UnlockRemove { profile: None, protector: s("pin") },
             Op::UnlockList { profile: p() },
+            Op::KeychainEnable { profile: p() },
+            Op::KeychainDisable { profile: None },
+            Op::KeychainList { profile: p() },
             Op::StopAgent,
         ];
         for op in ops {
@@ -1015,6 +1071,13 @@ mod tests {
         assert!(!entry.detached);
         let allow: PolicyAction = serde_json::from_str(r#"{"allow":{"invoker":"/x","script":null}}"#).unwrap();
         assert_eq!(allow, PolicyAction::Allow { invoker: s("/x"), script: None, detached: false });
+        // A Keychain listing's optional parts may be left out.
+        let copy: KeychainCopy = serde_json::from_str(r#"{"item":"c","service":"s","account":""}"#).unwrap();
+        assert!(copy.apps.is_empty() && copy.dropped.is_empty() && copy.refused.is_empty());
+        let skip: KeychainSkip = serde_json::from_str(r#"{"item":"c","reason":"r"}"#).unwrap();
+        assert_eq!(skip.service, None);
+        let reply: Reply = serde_json::from_str(r#"{"keychain":{"enabled":false}}"#).unwrap();
+        assert_eq!(reply, Reply::Keychain { enabled: false, copies: vec![], skipped: vec![] });
     }
 
     #[test]
@@ -1034,6 +1097,18 @@ mod tests {
             Reply::Protectors {
                 profile: s("work"),
                 protectors: vec![ProtectorInfo { name: s("pin"), attempts_left: Some(4) }],
+            },
+            Reply::Keychain {
+                enabled: true,
+                copies: vec![KeychainCopy {
+                    item: s("c1"),
+                    service: s("svc"),
+                    account: s("me"),
+                    apps: vec![s("/Applications/A.app")],
+                    dropped: vec![s("b (not an app)")],
+                    refused: vec![s("/Applications/C.app")],
+                }],
+                skipped: vec![KeychainSkip { item: s(""), service: None, reason: s("reprompt") }],
             },
             Reply::Done,
             Reply::Items {
@@ -1112,6 +1187,7 @@ mod tests {
             (Server, "the server refused the request"),
             (Config, "the configuration is invalid"),
             (Internal, "internal agent error"),
+            (MacOsOnly, "the Keychain mirror is macOS only (Linux apps read the vault through bwss)"),
         ];
         for (e, msg) in all {
             assert_eq!(e.to_string(), msg);

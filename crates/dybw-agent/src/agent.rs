@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use dybw_native::fsutil::User;
-use dybw_proto::{AgentError, Field, Op, Part, PolicyAction, Reply, Sealed, Select, Target};
+use dybw_proto::{
+    AgentError, Field, KeychainCopy, KeychainSkip, Op, Part, PolicyAction, Reply, Sealed, Select, Target,
+};
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
@@ -62,6 +64,9 @@ fn kind(op: &Op) -> &'static str {
         Op::UnlockAdd { .. } => "unlock-add",
         Op::UnlockRemove { .. } => "unlock-remove",
         Op::UnlockList { .. } => "unlock-list",
+        Op::KeychainEnable { .. } => "keychain-enable",
+        Op::KeychainDisable { .. } => "keychain-disable",
+        Op::KeychainList { .. } => "keychain-list",
         Op::StopAgent => "stop_agent",
         _ => "other",
     }
@@ -70,6 +75,28 @@ fn kind(op: &Op) -> &'static str {
 /// The values a write request carries, by part.
 fn given(password: Option<Sealed>, notes: Option<Sealed>) -> Vec<(Part, Sealed)> {
     [(Part::Password, password), (Part::Notes, notes)].into_iter().filter_map(|(p, v)| Some((p, v?))).collect()
+}
+
+/// The proto form of the Keychain mirror's listing.
+fn keychain_reply(crate::keychain::Listing { enabled, report }: crate::keychain::Listing) -> Reply {
+    let copies = report
+        .copies
+        .into_iter()
+        .map(|(item, c)| KeychainCopy {
+            item,
+            service: c.service,
+            account: c.account,
+            apps: c.apps,
+            dropped: c.dropped,
+            refused: c.refused,
+        })
+        .collect();
+    let skipped = report
+        .skipped
+        .into_iter()
+        .map(|s| KeychainSkip { item: s.item, service: s.service, reason: s.reason })
+        .collect();
+    Reply::Keychain { enabled, copies, skipped }
 }
 
 /// The audit name of a `dybw policy` request.
@@ -114,6 +141,8 @@ pub struct Agent {
     pub(crate) audit: Arc<dyn Audit>,
     /// The SSH agent served next to this one, for `dybw ssh list` and `dybw doctor`.
     pub(crate) ssh: OnceLock<Weak<crate::ssh_agent::SshAgent>>,
+    /// Whether this system has the macOS Keychain, which `dybw keychain` needs (ADR 0026); tests set it either way.
+    pub(crate) keychain: bool,
     /// Test hook: the guard announces on `.0` that it reached the post-suspend lock, and waits for `.1` first.
     #[cfg(test)]
     pub(crate) lock_gate: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -148,6 +177,7 @@ impl Agent {
             resolver,
             audit,
             ssh: OnceLock::new(),
+            keychain: cfg!(target_os = "macos"),
             #[cfg(test)]
             lock_gate: None,
             workers: Mutex::default(),
@@ -232,6 +262,8 @@ impl Agent {
                 | Op::Purge { .. }
                 | Op::UnlockAdd { .. }
                 | Op::UnlockRemove { .. }
+                | Op::KeychainEnable { .. }
+                | Op::KeychainDisable { .. }
         );
         // An AI-class caller reads names and status only: no value, no write, no unlock or login (no prompt is raised
         // on its behalf), no policy, no stop (it could restart the agent under its own environment). An unknown caller
@@ -254,6 +286,10 @@ impl Agent {
                 Some((kind(&op), named, profile.clone()))
             }
             Op::Policy { profile, action } => Some((policy_op(action), None, profile.clone())),
+            // Turning the Keychain mirror on or off is for a named invoker only (ADR 0026).
+            Op::KeychainEnable { profile } | Op::KeychainDisable { profile } => {
+                Some((kind(&op), None, profile.clone()))
+            }
             _ => None,
         };
         let barred = !may_unlock(&who.caller) || (matches!(who.caller, Caller::Unknown { .. }) && write);
@@ -372,6 +408,26 @@ impl Agent {
             // Names and counts only, as `status` (ADR 0012): open to every class.
             // An AI-class caller gets the names only, not how many tries are left.
             Op::UnlockList { profile } => self.on_profile(profile.as_deref(), Cmd::Protectors { names_only: ai }).await,
+            Op::KeychainEnable { .. } | Op::KeychainDisable { .. } | Op::KeychainList { .. } if !self.keychain => {
+                Reply::Error { error: AgentError::MacOsOnly }
+            }
+            Op::KeychainEnable { profile } => {
+                self.on_profile(profile.as_deref(), Cmd::KeychainEnable { caller: caller() }).await
+            }
+            Op::KeychainDisable { profile } => {
+                self.on_profile(profile.as_deref(), Cmd::KeychainDisable { caller: caller() }).await
+            }
+            // Open to every class, as `status` (ADR 0012); an AI-class caller gets the services and ids only.
+            Op::KeychainList { profile } => {
+                let (out, listing) = tokio::sync::oneshot::channel();
+                match (
+                    self.on_profile(profile.as_deref(), Cmd::KeychainList { names_only: ai, out }).await,
+                    listing.await,
+                ) {
+                    (Reply::Done, Ok(listing)) => keychain_reply(listing),
+                    (other, _) => other,
+                }
+            }
             Op::Sync { target: Target::Profile(name) } => self.on_unlocked(Some(&name), Cmd::Sync, &who.caller).await,
             Op::Sync { target: Target::All } => self.sync_all().await,
             Op::Lock { target: Target::Profile(name) } => self.on_profile(Some(&name), Cmd::Lock).await,
@@ -695,6 +751,7 @@ pub(crate) mod testing {
         let mut agent = Agent::new(config, dir.to_owned(), user, spawn, resolver, audit.clone());
         let clock = Arc::new(FakeClock(Mutex::new((SystemTime::now(), Instant::now()))));
         agent.clock = clock.clone();
+        agent.keychain = true;
         Rig { agent: Arc::new(agent), clock, host, tree, audit }
     }
 
@@ -862,6 +919,9 @@ mod tests {
             Op::UnlockAdd { profile: None, protector: "pin".into(), any: false, watch: false },
             Op::UnlockRemove { profile: None, protector: "pin".into() },
             Op::UnlockList { profile: None },
+            Op::KeychainEnable { profile: None },
+            Op::KeychainDisable { profile: None },
+            Op::KeychainList { profile: None },
             Op::StopAgent,
             Op::Unknown,
         ];
@@ -888,6 +948,9 @@ mod tests {
                 "unlock-add",
                 "unlock-remove",
                 "unlock-list",
+                "keychain-enable",
+                "keychain-disable",
+                "keychain-list",
                 "stop_agent",
                 "other"
             ]

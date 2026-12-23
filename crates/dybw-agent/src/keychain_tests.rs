@@ -620,6 +620,7 @@ async fn the_listing_shows_an_ai_caller_names_only() {
     let Listing { report, .. } = listing(true).await;
     let c1 = &report.copies["c1"];
     assert_eq!((c1.service.as_str(), c1.account.as_str(), c1.apps.len()), ("svc.one", "", 0));
+    assert!(report.skipped.iter().all(|s| s.reason.is_empty()));
 }
 
 #[tokio::test]
@@ -667,4 +668,104 @@ async fn a_report_that_does_not_parse_is_written_again_by_a_removal() {
     assert!(fake(&rig).all().is_empty());
     assert_eq!(report(dir.path(), &rig), Report::default());
     assert_eq!(disable(&rig).await, Reply::Done);
+}
+
+#[tokio::test]
+async fn through_the_socket_only_a_named_invoker_turns_the_mirror_on_or_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(dir.path());
+    let switch = paths(dir.path(), &rig).keychain;
+    let on = || Op::KeychainEnable { profile: Some("work".into()) };
+    let off = || Op::KeychainDisable { profile: None };
+    for caller in [ai(), unknown()] {
+        let denied = Reply::Error { error: AgentError::Denied };
+        assert_eq!(rig.agent.dispatch_as(on(), caller.clone()).await, denied);
+        assert_eq!(rig.agent.dispatch_as(off(), caller).await, denied);
+    }
+    assert!(!switch.exists());
+    // Refused before the worker, which is not even started: one line each, under the worker's own names.
+    assert_eq!(rig.agent.worker_count(), 0);
+    let mut seen = 0;
+    let denied = |op| (op, None, Verdict::Denied, None);
+    let lines = audited(&rig, &mut seen);
+    assert_eq!(
+        lines,
+        [denied("keychain-enable"), denied("keychain-disable"), denied("keychain-enable"), denied("keychain-disable")]
+    );
+    assert_eq!(rig.agent.dispatch(on()).await, Reply::Done);
+    assert!(switch.exists());
+    assert_eq!(rig.agent.dispatch(off()).await, Reply::Done);
+    assert!(!switch.exists());
+    let confirmed = |op| (op, None, Verdict::Confirmed, None);
+    assert_eq!(audited(&rig, &mut seen), [confirmed("keychain-enable"), confirmed("keychain-disable")]);
+}
+
+#[tokio::test]
+async fn the_listing_through_the_socket_shows_an_ai_caller_services_and_ids_only() {
+    let apps = tempfile::tempdir().unwrap();
+    let one = app(apps.path(), "One.app");
+    let mut skipped = marked("c2", "svc.two", &[]);
+    skipped["reprompt"] = json!(1);
+    let ciphers = [marked("c1", "svc.one", &[("keychain:app", &format!("{}\nrelative.app", one.display()))]), skipped];
+    let (_dir, rig) = mirrored(&ciphers).await;
+    let list = || Op::KeychainList { profile: None };
+    let full = Reply::Keychain {
+        enabled: true,
+        copies: vec![dybw_proto::KeychainCopy {
+            item: "c1".into(),
+            service: "svc.one".into(),
+            account: "me".into(),
+            apps: vec![one.display().to_string()],
+            dropped: vec!["relative.app (not an absolute path)".into()],
+            refused: vec![],
+        }],
+        skipped: vec![dybw_proto::KeychainSkip {
+            item: "c2".into(),
+            service: Some("svc.two".into()),
+            reason: "reprompt".into(),
+        }],
+    };
+    let got = rig.agent.dispatch(list()).await;
+    assert_eq!(got, full);
+    // An unknown caller is not an AI one: it sees what `status` would show it.
+    assert_eq!(rig.agent.dispatch_as(list(), unknown()).await, full);
+    let names = Reply::Keychain {
+        enabled: true,
+        copies: vec![dybw_proto::KeychainCopy {
+            item: "c1".into(),
+            service: "svc.one".into(),
+            account: String::new(),
+            apps: vec![],
+            dropped: vec![],
+            refused: vec![],
+        }],
+        skipped: vec![dybw_proto::KeychainSkip {
+            item: "c2".into(),
+            service: Some("svc.two".into()),
+            reason: String::new(),
+        }],
+    };
+    assert_eq!(rig.agent.dispatch_as(list(), ai()).await, names);
+    // A profile the config does not name answers as every other request does.
+    let nope = Op::KeychainList { profile: Some("nope".into()) };
+    assert_eq!(rig.agent.dispatch(nope).await, Reply::Error { error: AgentError::Config });
+}
+
+#[tokio::test]
+async fn the_keychain_commands_are_refused_off_macos() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig(dir.path());
+    Arc::get_mut(&mut rig.agent).unwrap().keychain = false;
+    let ops = [
+        Op::KeychainEnable { profile: None },
+        Op::KeychainDisable { profile: None },
+        Op::KeychainList { profile: None },
+    ];
+    for op in ops {
+        assert_eq!(rig.agent.dispatch(op).await, Reply::Error { error: AgentError::MacOsOnly });
+    }
+    assert!(!paths(dir.path(), &rig).keychain.exists());
+    // The caller rules come first: an AI-class caller is denied, and that is audited.
+    let on = Op::KeychainEnable { profile: None };
+    assert_eq!(rig.agent.dispatch_as(on, ai()).await, Reply::Error { error: AgentError::Denied });
 }

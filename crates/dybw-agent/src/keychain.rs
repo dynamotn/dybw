@@ -165,7 +165,7 @@ pub(crate) fn save(file: &Path, report: &Report) -> std::io::Result<()> {
 }
 
 /// What `dybw keychain list` shows: the switch, and the report. With `names_only` (an AI-class caller), no account
-/// and no app of any copy.
+/// and no app of any copy, and no reason of any skip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listing {
     pub enabled: bool,
@@ -180,6 +180,10 @@ pub(crate) fn listing(switch: &Path, report_file: &Path, names_only: bool, uid: 
             copy.apps.clear();
             copy.dropped.clear();
             copy.refused.clear();
+        }
+        // As `dybw doctor` shows it: a reason may quote a port error, more than a name.
+        for skip in &mut report.skipped {
+            skip.reason.clear();
         }
     }
     Listing { enabled: enabled(switch, uid), report }

@@ -234,6 +234,13 @@ fn every_command_maps_to_its_op() {
             Op::UnlockAdd { profile: Some(s("p")), protector: s("pin"), any: false, watch: false },
         ),
         (vec!["unlock", "remove", "pin"], Reply::Done, Op::UnlockRemove { profile: Some(s("p")), protector: s("pin") }),
+        (vec!["keychain", "enable"], Reply::Done, Op::KeychainEnable { profile: Some(s("p")) }),
+        (vec!["keychain", "disable"], Reply::Done, Op::KeychainDisable { profile: Some(s("p")) }),
+        (
+            vec!["keychain", "list"],
+            Reply::Keychain { enabled: true, copies: vec![], skipped: vec![] },
+            Op::KeychainList { profile: Some(s("p")) },
+        ),
         (vec!["lock", "--all"], Reply::Done, Op::Lock { target: Target::All }),
         (vec!["lock"], Reply::Done, Op::Lock { target: Target::Profile(s("p")) }),
         (vec!["sync", "--all"], Reply::Done, Op::Sync { target: Target::All }),
@@ -1121,6 +1128,54 @@ fn unlock_list_prints_each_protector_and_needs_no_agent() {
     // No agent: no PIN anywhere, and none is started to say so.
     let env = env_in(base().path(), None, None);
     assert_eq!(run_in(&env, &["unlock", "list"]), (0, s(""), s("")));
+}
+
+#[test]
+fn keychain_list_prints_each_copy_and_says_on_stderr_what_was_left_out() {
+    use dybw_proto::{KeychainCopy, KeychainSkip};
+    let copy = |item: &str, service: &str, account: &str, apps: &[&str]| KeychainCopy {
+        item: s(item),
+        service: s(service),
+        account: s(account),
+        apps: apps.iter().map(|a| s(a)).collect(),
+        dropped: vec![],
+        refused: vec![],
+    };
+    let mut one_copy = copy("c1", "svc\tone", "me\n", &["/A.app", "/B\x1b.app"]);
+    one_copy.dropped = vec![s("rel.app (not an absolute path)")];
+    one_copy.refused = vec![s("/C.app")];
+    let reply = Reply::Keychain {
+        enabled: true,
+        copies: vec![one_copy, copy("c2", "svc.two", "", &[])],
+        skipped: vec![
+            KeychainSkip { item: s("c3"), service: Some(s("svc.\x07three")), reason: s("reprompt\r") },
+            KeychainSkip { item: s(""), service: None, reason: s("") },
+        ],
+    };
+    let (r, op) = one(&["keychain", "list"], reply);
+    assert_eq!(op, Op::KeychainList { profile: None });
+    assert_eq!(r.0, 0);
+    assert_eq!(r.1, "svc\\x09one\tme\\x0a\t/A.app,/B\\x1b.app\tc1\nsvc.two\t-\t-\tc2\n");
+    assert_eq!(
+        r.2,
+        "dybw: svc\\x09one: app left out: rel.app (not an absolute path)\n\
+         dybw: svc\\x09one: app the Keychain would not trust: /C.app\n\
+         dybw: skipped svc.\\x07three (item c3): reprompt\\x0d\n\
+         dybw: skipped - (item -): -\n"
+    );
+    let (r, _) = one(&["keychain", "list"], Reply::Keychain { enabled: false, copies: vec![], skipped: vec![] });
+    assert_eq!(r, (0, s(""), s("dybw: the Keychain mirror is off on this device (dybw keychain enable)\n")));
+    let (r, _) = one(&["keychain", "list"], Reply::Done);
+    assert_eq!(r.0, 1);
+}
+
+#[test]
+fn the_keychain_commands_say_when_they_are_refused() {
+    let (r, _) = one(&["keychain", "enable"], Reply::Error { error: AgentError::Denied });
+    assert!(r.0 == 1 && r.2.contains("denied"), "{}", r.2);
+    let (r, _) = one(&["keychain", "list"], Reply::Error { error: AgentError::MacOsOnly });
+    assert_eq!(r.0, 1);
+    assert!(r.2.contains("the Keychain mirror is macOS only"), "{}", r.2);
 }
 
 #[test]

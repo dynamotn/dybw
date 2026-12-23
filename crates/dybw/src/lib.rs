@@ -180,6 +180,12 @@ enum Cmd {
         #[command(subcommand)]
         command: PolicyCmd,
     },
+    /// The Keychain mirror (macOS): copies of the vault items marked `keychain:id` in the login Keychain, for the apps
+    /// named in `keychain:app`. Off until `enable` on this device.
+    Keychain {
+        #[command(subcommand)]
+        command: KeychainCmd,
+    },
     /// The SSH agent (`$XDG_RUNTIME_DIR/dybw/ssh-agent.sock`).
     Ssh {
         #[command(subcommand)]
@@ -236,6 +242,18 @@ enum UnlockCmd {
 enum AgentCmd {
     /// Stop the agent (locks every profile).
     Stop,
+}
+
+/// The Keychain mirror's device switch and its copies (ADR 0026).
+#[derive(Subcommand, Debug)]
+enum KeychainCmd {
+    /// Mirror the profile's marked items into the login Keychain on this device, after each unlock and sync.
+    Enable,
+    /// Stop mirroring on this device and delete every copy the profile made.
+    Disable,
+    /// The copies (service, account, apps, item id), then on stderr whether the mirror is on, the app paths left
+    /// out, and the marked items not copied, with why.
+    List,
 }
 
 #[derive(Subcommand, Debug)]
@@ -597,6 +615,35 @@ fn execute(cmd: Cmd, profile: Option<String>, env: &Env, out: &mut dyn Write, er
             }
             for p in profiles.iter().filter(|p| !p.unlocked) {
                 writeln!(err, "dybw: profile {} is locked: its SSH keys are not offered", escape(&p.name))?;
+            }
+            Ok(0)
+        }
+        Cmd::Keychain { command: KeychainCmd::Enable } => done(ask_started(env, Op::KeychainEnable { profile })?),
+        Cmd::Keychain { command: KeychainCmd::Disable } => done(ask_started(env, Op::KeychainDisable { profile })?),
+        Cmd::Keychain { command: KeychainCmd::List } => {
+            let Reply::Keychain { enabled, copies, skipped } = ask_started(env, Op::KeychainList { profile })? else {
+                return Err(Fail::Unexpected);
+            };
+            let or_dash = |s: &str| if s.is_empty() { "-".to_owned() } else { escape(s) };
+            for c in &copies {
+                let apps = c.apps.iter().map(|a| escape(a)).collect::<Vec<_>>().join(",");
+                let row = [escape(&c.service), or_dash(&c.account), or_dash(&apps), escape(&c.item)];
+                writeln!(out, "{}", row.join("\t"))?;
+            }
+            if !enabled {
+                writeln!(err, "dybw: the Keychain mirror is off on this device (dybw keychain enable)")?;
+            }
+            for c in &copies {
+                for app in &c.dropped {
+                    writeln!(err, "dybw: {}: app left out: {}", escape(&c.service), escape(app))?;
+                }
+                for app in &c.refused {
+                    writeln!(err, "dybw: {}: app the Keychain would not trust: {}", escape(&c.service), escape(app))?;
+                }
+            }
+            for s in &skipped {
+                let service = s.service.as_deref().map_or_else(|| "-".to_owned(), escape);
+                writeln!(err, "dybw: skipped {service} (item {}): {}", or_dash(&s.item), or_dash(&s.reason))?;
             }
             Ok(0)
         }
