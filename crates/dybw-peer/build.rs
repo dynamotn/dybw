@@ -1,14 +1,16 @@
-//! macOS: build `src/enclave/secure_enclave.swift` into a static library with `xcrun swiftc` and link it with the
-//! frameworks and the Swift runtime it needs. Other systems build nothing (the enclave is a stub there).
+//! macOS: build the Swift shims (the enclave and the Keychain) into one static library with `xcrun swiftc` and link
+//! it with the frameworks and the Swift runtime it needs. Other systems build nothing (both are stubs there).
 
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 
-const SOURCE: &str = "src/enclave/secure_enclave.swift";
+const SOURCES: [&str; 2] = ["src/enclave/secure_enclave.swift", "src/keychain/keychain.swift"];
 
 fn main() {
-    println!("cargo:rerun-if-changed={SOURCE}");
+    for source in SOURCES {
+        println!("cargo:rerun-if-changed={source}");
+    }
     for var in ["MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "SDKROOT"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
@@ -29,12 +31,12 @@ fn main() {
         .args(["-target", &format!("{arch}-apple-macosx{version}")])
         .arg("-module-cache-path")
         .arg(out.join("module-cache"))
-        .arg(SOURCE)
+        .args(SOURCES)
         .arg("-o")
         .arg(&library)
         .status();
     if !matches!(status, Ok(s) if s.success()) {
-        panic!("xcrun swiftc failed to build {SOURCE}: {status:?}");
+        panic!("xcrun swiftc failed to build {SOURCES:?}: {status:?}");
     }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=dybw_enclave");

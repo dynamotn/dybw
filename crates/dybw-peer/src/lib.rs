@@ -14,6 +14,8 @@
 //! `keyring` takes `pam_bwss`'s handover from the user's kernel keyring (Linux only).
 //!
 //! [`enclave`] reaches the Secure Enclave and Touch ID through a Swift shim (macOS; a stub elsewhere).
+//!
+//! [`keychain`] writes the Keychain mirror's copies through the same shim (macOS; a stub elsewhere).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -28,6 +30,7 @@ pub mod clipboard;
 pub mod enclave;
 #[cfg(feature = "fake")]
 mod fake;
+pub mod keychain;
 #[cfg(target_os = "linux")]
 pub mod keyring;
 #[cfg(all(feature = "fake", not(debug_assertions)))]
