@@ -23,6 +23,9 @@ the SSH keys in your vault.
   through `pam_bwss`. You type the master password far less often.
 - **SSH agent.** SSH keys stored in the vault, each signature confirmed, `session-bind@openssh.com` host
   verification, refusal of SHA-1 RSA. Private keys never leave the agent.
+- **Keychain mirror (macOS).** Copies the items you mark into the login Keychain, for apps that read only the
+  Keychain. Off until you enable it on each Mac, with an access list of the apps you name
+  ([docs/keychain.md](docs/keychain.md)).
 - **The everyday parts.** TOTP codes, add, edit, generate and trash logins, and clipboard copies marked as secret
   and cleared after 30 seconds.
 
@@ -123,6 +126,23 @@ Each signature asks for confirmation. The prompt names the client, the key and t
 whether that host is verified. Git commit signing works the same way and is labelled "NOT an SSH login". See
 [docs/ssh-agent.md](docs/ssh-agent.md).
 
+## Mirror chosen items into the macOS Keychain
+
+Some macOS apps read their secrets only from the login Keychain. Mark the item in the vault with custom fields:
+`keychain:id` (the Keychain service), and optionally `keychain:account` and `keychain:app` (the `.app` bundles that
+may read it without a prompt, one per line). Then turn the mirror on for the profile on this Mac:
+
+```sh
+dybw keychain enable
+dybw sync
+dybw keychain list           # service, account, apps, item id; skipped items on stderr
+dybw keychain disable        # stop, and delete every copy
+```
+
+The agent updates the copies after each unlock and sync. A copy outlives `dybw lock`, and the apps you name read it
+without asking dybw, so mirror only what an app cannot get any other way. SSH keys, TOTP seeds, note values and
+reprompt items are never mirrored. See [docs/keychain.md](docs/keychain.md).
+
 ## Let a script read one item
 
 The first time a program reads a value, the agent asks you in the pinentry, or with Touch ID on a Mac:
@@ -200,6 +220,7 @@ to set up shell completions.
 | `dybw generate <len> [name [user]]` | Print a password, or save a new login with one |
 | `dybw policy show\|allow\|deny\|forget` | Which programs may read values |
 | `dybw ssh list` | Keys the SSH agent offers |
+| `dybw keychain enable\|disable\|list` | The Keychain mirror on this Mac (macOS) |
 | `dybw audit [--ai] [-n N]` | The latest audit lines |
 | `dybw doctor` | Check the setup |
 | `dybw agent stop` | Stop the agent and lock every profile |
@@ -230,7 +251,7 @@ runs in the same process.
 | `dybw` | The client binary, and the rbw shim when invoked as `rbw` |
 | `dybw-agent` | The agent: caller identity, policy, audit, one worker per profile, the SSH agent |
 | `dybw-proto` | Versioned IPC types and framing (u32 big-endian length, at most 1 MiB) |
-| `dybw-peer` | Platform layer: who is on the other end of a socket, the secret clipboard (the only crate with `unsafe`) |
+| `dybw-peer` | Platform layer: who is on the other end of a socket, the secret clipboard, the Keychain (the only crate with `unsafe`) |
 
 ## Security model
 
@@ -241,7 +262,9 @@ runs in the same process.
 - **Grants are a convenience, not a boundary.** Code running as you can defeat them. The boundaries that hold are
   the AI harness's sandbox, which must not reach the agent, and the out-of-band confirmation.
 - **Nothing that grants access comes from a synced file.** The policy, the protectors and the harness list are
-  device state under `~/.local/state/dybw`. `config.toml` can be synced with your dotfiles and holds no secret.
+  device state under `~/.local/state/dybw`. `config.toml` can be synced with your dotfiles and holds no secret. The
+  one exception is the Keychain mirror, whose `keychain:app` list comes from the vault; it does nothing until you
+  enable it on this device ([docs/keychain.md](docs/keychain.md)).
 - **The agent trusts only its own home.** It refuses to start when `HOME` is not your home in the password
   database, and it ignores the caller's `XDG_*` variables. It also denies debugger attach (`PT_DENY_ATTACH` on
   macOS, `PR_SET_DUMPABLE=0` on Linux).
@@ -249,8 +272,8 @@ runs in the same process.
 
 The details are in [docs/policy.md](docs/policy.md) (caller policy, AI agents, audit log, writes) and
 [docs/local-unlock.md](docs/local-unlock.md) (protectors). The design records behind them are ADR 0006 (local unlock
-protectors), ADR 0008 (one config file), ADR 0012 (AI agents as callers) and ADR 0025 (the agent as the vault
-client). They live in the dybw specification repository.
+protectors), ADR 0008 (one config file), ADR 0012 (AI agents as callers), ADR 0025 (the agent as the vault
+client) and ADR 0026 (the Keychain mirror). They live in the dybw specification repository.
 
 ## Status
 
