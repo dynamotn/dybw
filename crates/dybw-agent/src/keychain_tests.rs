@@ -727,8 +727,6 @@ async fn the_listing_through_the_socket_shows_an_ai_caller_services_and_ids_only
     };
     let got = rig.agent.dispatch(list()).await;
     assert_eq!(got, full);
-    // An unknown caller is not an AI one: it sees what `status` would show it.
-    assert_eq!(rig.agent.dispatch_as(list(), unknown()).await, full);
     let names = Reply::Keychain {
         enabled: true,
         copies: vec![dybw_proto::KeychainCopy {
@@ -745,6 +743,8 @@ async fn the_listing_through_the_socket_shows_an_ai_caller_services_and_ids_only
             reason: String::new(),
         }],
     };
+    // An unknown caller may be an AI agent (ADR 0012): it gets the same.
+    assert_eq!(rig.agent.dispatch_as(list(), unknown()).await, names);
     assert_eq!(rig.agent.dispatch_as(list(), ai()).await, names);
     // As `list` and `ssh list`: an AI-class or unknown caller's listing leaves a line, an invoker's none.
     let listed: Vec<_> =

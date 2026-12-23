@@ -418,11 +418,13 @@ impl Agent {
             Op::KeychainDisable { profile } => {
                 self.on_profile(profile.as_deref(), Cmd::KeychainDisable { caller: caller() }).await
             }
-            // Open to every class, as `status` (ADR 0012); an AI-class caller gets the services and ids only.
+            // Open to every class, as `status` (ADR 0012); an AI-class or unknown caller (which may be an AI agent)
+            // gets the services and ids only.
             Op::KeychainList { profile } => {
+                let unknown = matches!(who.caller, Caller::Unknown { .. });
                 let (out, listing) = tokio::sync::oneshot::channel();
                 match (
-                    self.on_profile(profile.as_deref(), Cmd::KeychainList { names_only: ai, out }).await,
+                    self.on_profile(profile.as_deref(), Cmd::KeychainList { names_only: ai || unknown, out }).await,
                     listing.await,
                 ) {
                     (Reply::Done, Ok(listing)) => keychain_reply(listing),
