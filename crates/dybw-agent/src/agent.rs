@@ -250,6 +250,7 @@ impl Agent {
         let logged = sensitive.clone().filter(|_| !matches!(op, Op::Policy { .. })).or_else(|| match &op {
             Op::List { profile, .. } | Op::Search { profile, .. } => Some((kind(&op), None, profile.clone())),
             Op::SshList => Some(("ssh-list", None, None)),
+            Op::KeychainList { profile } => Some((kind(&op), None, profile.clone())),
             _ => None,
         });
         // Enrolling or dropping a protector changes how the profile unlocks: a write of the device's state.
@@ -364,7 +365,7 @@ impl Agent {
             return;
         }
         let verdict = match reply {
-            Reply::Items { .. } | Reply::SshKeys { .. } => Verdict::Listed,
+            Reply::Items { .. } | Reply::SshKeys { .. } | Reply::Keychain { .. } => Verdict::Listed,
             Reply::Error { error } if !matches!(error, AgentError::Denied | AgentError::Prompt) => Verdict::Failed,
             _ => return,
         };

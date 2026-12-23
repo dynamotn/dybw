@@ -746,6 +746,10 @@ async fn the_listing_through_the_socket_shows_an_ai_caller_services_and_ids_only
         }],
     };
     assert_eq!(rig.agent.dispatch_as(list(), ai()).await, names);
+    // As `list` and `ssh list`: an AI-class or unknown caller's listing leaves a line, an invoker's none.
+    let listed: Vec<_> =
+        rig.audit.events().iter().filter(|e| e.op == "keychain-list").map(|e| (e.caller.clone(), e.verdict)).collect();
+    assert_eq!(listed, [(unknown(), Verdict::Listed), (ai(), Verdict::Listed)]);
     // A profile the config does not name answers as every other request does.
     let nope = Op::KeychainList { profile: Some("nope".into()) };
     assert_eq!(rig.agent.dispatch(nope).await, Reply::Error { error: AgentError::Config });
