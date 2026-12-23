@@ -65,12 +65,21 @@ private func isOurs(_ item: [String: Any], label: String? = nil) -> Bool {
     return label.map { Array(found.utf8) == Array($0.utf8) } ?? true
 }
 
+/// A query for one item by its reference, pinned to the file keychain's generic passwords.
+private func byRef(_ ref: Any) -> CFDictionary {
+    [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecUseDataProtectionKeychain as String: false,
+        kSecValueRef as String: ref,
+    ] as CFDictionary
+}
+
 /// Deletes each item by its reference; also says how many went.
 private func remove(_ items: [[String: Any]]) -> (OSStatus, Int) {
     var deleted = 0
     for item in items {
         guard let ref = item[kSecValueRef as String] else { return (errSecItemNotFound, deleted) }
-        let status = SecItemDelete([kSecValueRef as String: ref] as CFDictionary)
+        let status = SecItemDelete(byRef(ref))
         guard status == errSecSuccess else { return (status, deleted) }
         deleted += 1
     }
@@ -143,7 +152,7 @@ public func kcUpsert(
             kSecAttrLabel as String: label,
             kSecValueData as String: secret,
         ]
-        return SecItemUpdate([kSecValueRef as String: ref] as CFDictionary, changes as CFDictionary)
+        return SecItemUpdate(byRef(ref), changes as CFDictionary)
     }
 
     var access: SecAccess?
