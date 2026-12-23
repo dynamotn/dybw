@@ -122,16 +122,16 @@ fn audit(ctx: &Ctx, caller: &Caller, op: &'static str, verdict: Verdict) {
     });
 }
 
-/// Refused, and audited, unless a named invoker asks.
+/// Refused, and audited, unless a named invoker that is not detached asks ([`keychain::may_switch`]).
 fn refused(ctx: &Ctx, caller: &Caller, op: &'static str) -> bool {
-    let named = matches!(caller, Caller::Invoker { .. });
-    if !named {
+    let allowed = keychain::may_switch(caller);
+    if !allowed {
         audit(ctx, caller, op, Verdict::Denied);
     }
-    !named
+    !allowed
 }
 
-/// `dybw keychain enable`: the switch on, for a named invoker only; an unlocked profile is mirrored right after.
+/// `dybw keychain enable`: the switch on, for an attached named invoker only; an unlocked profile is mirrored right after.
 pub(super) fn enable(shared: &Shared, ctx: &Ctx, caller: &Caller) -> Reply {
     let op = "keychain-enable";
     if refused(ctx, caller, op) {
@@ -147,7 +147,7 @@ pub(super) fn enable(shared: &Shared, ctx: &Ctx, caller: &Caller) -> Reply {
     Reply::Done
 }
 
-/// `dybw keychain disable`: the switch off and every copy deleted, for a named invoker only.
+/// `dybw keychain disable`: the switch off and every copy deleted, for an attached named invoker only.
 pub(super) async fn disable<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, caller: &Caller) -> Reply {
     let op = "keychain-disable";
     if refused(ctx, caller, op) {

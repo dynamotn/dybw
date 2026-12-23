@@ -110,6 +110,15 @@ fn copy(value: &str, service: &str, account: &str) -> Option<(String, String, St
     Some((value.into(), service.into(), account.into(), vec![]))
 }
 
+/// The test invoker, detached: its parent is gone, so it may be an AI agent's leftover (ADR 0026: refused).
+fn detached() -> crate::caller::Caller {
+    let mut caller = invoker();
+    if let crate::caller::Caller::Invoker { at, .. } = &mut caller {
+        at.detached = true;
+    }
+    caller
+}
+
 /// An `.app` bundle under `dir`, by its resolved path.
 fn app(dir: &Path, name: &str) -> PathBuf {
     let bundle = dir.join(name);
@@ -431,11 +440,11 @@ async fn a_copy_of_an_item_that_cannot_be_read_now_is_kept() {
 }
 
 #[tokio::test]
-async fn only_a_named_invoker_turns_the_mirror_on_or_off() {
+async fn only_an_attached_named_invoker_turns_the_mirror_on_or_off() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(dir.path());
     let switch = paths(dir.path(), &rig).keychain;
-    for caller in [ai(), unknown()] {
+    for caller in [ai(), unknown(), detached()] {
         let on = work(&rig, Cmd::KeychainEnable { caller: caller.clone() }).await;
         let off = work(&rig, Cmd::KeychainDisable { caller }).await;
         assert_eq!((on, off), (Reply::Error { error: AgentError::Denied }, Reply::Error { error: AgentError::Denied }));
@@ -444,10 +453,8 @@ async fn only_a_named_invoker_turns_the_mirror_on_or_off() {
     let mut seen = 0;
     let denied = |op| (op, None, Verdict::Denied, None);
     let lines = audited(&rig, &mut seen);
-    assert_eq!(
-        lines,
-        [denied("keychain-enable"), denied("keychain-disable"), denied("keychain-enable"), denied("keychain-disable")]
-    );
+    let pair = [denied("keychain-enable"), denied("keychain-disable")];
+    assert_eq!(lines, [pair.clone(), pair.clone(), pair].concat());
     // A switch that cannot be written or removed (a directory in its place) fails, audited.
     std::fs::create_dir_all(&switch).unwrap();
     assert_eq!(enable(&rig).await, Reply::Error { error: AgentError::Internal });
@@ -671,13 +678,13 @@ async fn a_report_that_does_not_parse_is_written_again_by_a_removal() {
 }
 
 #[tokio::test]
-async fn through_the_socket_only_a_named_invoker_turns_the_mirror_on_or_off() {
+async fn through_the_socket_only_an_attached_named_invoker_turns_the_mirror_on_or_off() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(dir.path());
     let switch = paths(dir.path(), &rig).keychain;
     let on = || Op::KeychainEnable { profile: Some("work".into()) };
     let off = || Op::KeychainDisable { profile: None };
-    for caller in [ai(), unknown()] {
+    for caller in [ai(), unknown(), detached()] {
         let denied = Reply::Error { error: AgentError::Denied };
         assert_eq!(rig.agent.dispatch_as(on(), caller.clone()).await, denied);
         assert_eq!(rig.agent.dispatch_as(off(), caller).await, denied);
@@ -688,10 +695,8 @@ async fn through_the_socket_only_a_named_invoker_turns_the_mirror_on_or_off() {
     let mut seen = 0;
     let denied = |op| (op, None, Verdict::Denied, None);
     let lines = audited(&rig, &mut seen);
-    assert_eq!(
-        lines,
-        [denied("keychain-enable"), denied("keychain-disable"), denied("keychain-enable"), denied("keychain-disable")]
-    );
+    let pair = [denied("keychain-enable"), denied("keychain-disable")];
+    assert_eq!(lines, [pair.clone(), pair.clone(), pair].concat());
     assert_eq!(rig.agent.dispatch(on()).await, Reply::Done);
     assert!(switch.exists());
     assert_eq!(rig.agent.dispatch(off()).await, Reply::Done);

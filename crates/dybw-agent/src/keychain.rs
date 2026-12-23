@@ -81,6 +81,12 @@ pub fn enabled(path: &Path, uid: u32) -> bool {
     switch(path, uid) == Ok(true)
 }
 
+/// Who may turn the mirror on or off: a named invoker that is not detached. A detached one (nothing that ran it is
+/// left) could be an AI agent's leftover; an AI-class or unknown caller never may.
+pub(crate) fn may_switch(caller: &Caller) -> bool {
+    matches!(caller, Caller::Invoker { .. }) && !caller.detached()
+}
+
 /// Turn the device switch on (a 0600 file) or off (no file).
 pub(crate) fn set_switch(switch: &Path, on: bool) -> std::io::Result<()> {
     if on {

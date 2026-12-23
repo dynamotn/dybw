@@ -287,17 +287,21 @@ impl Agent {
                 Some((kind(&op), named, profile.clone()))
             }
             Op::Policy { profile, action } => Some((policy_op(action), None, profile.clone())),
-            // Turning the Keychain mirror on or off is for a named invoker only (ADR 0026).
+            // Turning the Keychain mirror on or off is for a named invoker that is not detached only (ADR 0026).
             Op::KeychainEnable { profile } | Op::KeychainDisable { profile } => {
                 Some((kind(&op), None, profile.clone()))
             }
             _ => None,
         };
-        let barred = !may_unlock(&who.caller) || (matches!(who.caller, Caller::Unknown { .. }) && write);
+        let barred = if matches!(op, Op::KeychainEnable { .. } | Op::KeychainDisable { .. }) {
+            !crate::keychain::may_switch(&who.caller)
+        } else {
+            !may_unlock(&who.caller) || (matches!(who.caller, Caller::Unknown { .. }) && write)
+        };
         if let Some(s) = refused
             && barred
         {
-            return self.deny(who, s, "an AI-class caller asked for a value, a write, a prompt, the policy or a stop, or an unknown caller for a write: denied");
+            return self.deny(who, s, "an AI-class caller asked for a value, a write, a prompt, the policy or a stop, an unknown caller for a write, or other than an attached named invoker to switch the Keychain mirror: denied");
         }
         if let Some(s) = sensitive.clone()
             && !self.resolver.recheck(who)
