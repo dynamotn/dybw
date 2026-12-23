@@ -19,31 +19,34 @@ use crate::policy::{AuditEvent, Verdict};
 use crate::session::Ctx;
 
 /// Run `job` on the Keychain off the worker's thread, under the Keychain lock: it gets the last report and returns
-/// the new one, which is saved when it changed, and what to audit under `caller`.
+/// the new one, which is saved when it changed (or the last could not be read), and what to audit under `caller`.
+/// Whether the job knew every copy, and whether the report on disk is readable now.
 async fn run<H: Host>(
     shared: &Shared,
     host: &H,
     ctx: &Ctx,
     caller: Caller,
     job: impl FnOnce(&dyn Keychain, &Report) -> keychain::Done + Send + 'static,
-) -> bool {
+) -> (bool, bool) {
     let (kc, one, file) = (host.keychain(), shared.keychain.clone(), ctx.paths.keychain_report.clone());
     let (audit, profile) = (ctx.audit.clone(), ctx.profile.name.clone());
     // A lock that cancels the task does not stop this thread: what it wrote is still saved and audited.
     let done = tokio::task::spawn_blocking(move || {
         let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
-        let last = keychain::load(&file);
+        let (last, unreadable) = keychain::load_checked(&file);
         let (next, events, known) = job(&*kc, &last);
-        if next != last
-            && let Err(e) = keychain::save(&file, &next)
-        {
-            tracing::warn!(profile, "the Keychain mirror's report was not saved: {}", e.kind());
-        }
+        let saved = (next == last && !unreadable) || {
+            let saved = keychain::save(&file, &next);
+            if let Err(e) = &saved {
+                tracing::warn!(profile, "the Keychain mirror's report was not saved: {}", e.kind());
+            }
+            saved.is_ok()
+        };
         keychain::record(&*audit, &profile, &caller, events);
-        known
+        (known, saved)
     })
     .await;
-    done.unwrap_or(false)
+    done.unwrap_or((false, false))
 }
 
 /// One mirror run, after an unlock or a sync: nothing at all, not even a scan, while the switch is off.
@@ -64,8 +67,8 @@ pub(super) async fn mirror<H: Host>(shared: &Shared, host: &H, ctx: &Ctx) -> Rep
 }
 
 /// Turn the switch off, then delete every copy this profile made (`disable`, a new login, a purge), audited under
-/// `caller` with `why`. The copies go even when the switch file cannot be removed; that, and a report that cannot be
-/// read, or a Keychain that cannot be listed (so which copies there are is unknown), is logged and returned.
+/// `caller` with `why`. The copies go even when the switch file cannot be removed; that, a report that cannot be
+/// written again, or a Keychain that cannot be listed (so which copies there are is unknown), is logged and returned.
 pub(super) async fn clear<H: Host>(
     shared: &Shared,
     host: &H,
@@ -82,13 +85,16 @@ pub(super) async fn clear<H: Host>(
         _ => Ok(()),
     };
     let listed = listed.inspect_err(|e| {
-        tracing::warn!(profile = %ctx.profile.name, "the Keychain copies are not known, none was removed: {e}");
+        tracing::warn!(profile = %ctx.profile.name, "the Keychain mirror's report cannot be read: {e}");
     });
     let (profile, quiet) = (ctx.profile.name.clone(), !was_on && listed.is_ok());
     let job = move |kc: &dyn Keychain, last: &Report| keychain::clear(kc, last, why, &profile, quiet);
-    let known = run(shared, host, ctx, caller.clone(), job).await;
-    let known = if known { Ok(()) } else { Err(std::io::Error::other("the Keychain cannot be read")) };
-    off.and(listed).and(known)
+    // A report that could not be read is written again: once that worked, the next removal starts clean.
+    let (known, saved) = run(shared, host, ctx, caller.clone(), job).await;
+    let fail = |why: &str| Err(std::io::Error::other(why.to_owned()));
+    let known = if known { Ok(()) } else { fail("the Keychain cannot be read") };
+    let saved = if saved { Ok(()) } else { fail("the report cannot be written") };
+    off.and(known).and(saved)
 }
 
 /// [`clear`] for a new login or a purge, which go on whatever it says: a failure is audited (`keychain-clear`).

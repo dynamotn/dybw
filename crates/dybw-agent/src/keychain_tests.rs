@@ -238,8 +238,9 @@ async fn excluded_items_never_reach_the_keychain_and_each_says_why() {
         marked("d2", "svc.dup", &[]),
         marked("i1", "bad\0service", &[]),
         marked("b1", "svc.bytes", &[("keychain:password", "AAEC"), ("keychain:encoding", "base64")]),
-        // Bytes that are not text: never a seed.
+        // Bytes that are not text: never a seed, unless they start as a URI of one.
         marked("b2", "svc.binary", &[("keychain:password", "/w=="), ("keychain:encoding", "base64")]),
+        marked("b3", "svc.binuri", &[("keychain:password", "b3RwYXV0aDovL/8="), ("keychain:encoding", "base64")]),
     ];
     let (dir, rig) = mirrored(&ciphers).await;
     // Only the base64 items and the winner of the two that share a service are copied.
@@ -254,6 +255,7 @@ async fn excluded_items_never_reach_the_keychain_and_each_says_why() {
         ("k1", "wrong-type"),
         ("i1", "invalid-id"),
         ("d2", "duplicate of d1"),
+        ("b3", "totp-seed"),
         ("n1", "note-value"),
         ("t1", "totp-seed"),
         ("t2", "totp-seed"),
@@ -646,4 +648,19 @@ async fn a_report_that_cannot_be_read_or_saved_still_leaves_the_audit_and_fails_
     assert_eq!(disable(&rig).await, Reply::Error { error: AgentError::Internal });
     assert_eq!(audited(&rig, &mut seen)[0], line("keychain-remove", "orphan", Verdict::Confirmed, why));
     assert!(fake(&rig).all().is_empty());
+}
+
+#[tokio::test]
+async fn a_report_that_does_not_parse_is_written_again_by_a_removal() {
+    let ciphers = [marked("c1", "svc.one", &[])];
+    let (dir, rig) = mirrored(&ciphers).await;
+    assert_eq!(disable(&rig).await, Reply::Done);
+    let file = paths(dir.path(), &rig).keychain_report;
+    std::fs::write(&file, "not a report").unwrap();
+    plant(&rig, "work/orphan", "svc.orphan");
+    // The copies are found by their label, and the report is written again: the disable succeeds, and so do the next.
+    assert_eq!(disable(&rig).await, Reply::Done);
+    assert!(fake(&rig).all().is_empty());
+    assert_eq!(report(dir.path(), &rig), Report::default());
+    assert_eq!(disable(&rig).await, Reply::Done);
 }

@@ -165,4 +165,19 @@ fn a_totp_seed_is_known_however_it_is_written() {
     assert_eq!(*seed(" jbsw y3dp ehpk 3pxp== "), "JBSWY3DPEHPK3PXP");
     assert_eq!(*seed("STEAM://abcd"), "ABCD");
     assert_eq!(*seed("otpauth://totp/x"), "", "a URI without a secret has none");
+    // The key's name in any case, the secret percent-decoded; a `%` that starts no escape is kept.
+    assert_eq!(*seed("otpauth://totp/x?Secret=jbsw%20y3dp%3D%3D&x=%zz"), "JBSWY3DP");
+    assert_eq!(*seed("otpauth://totp/x?secret=ab%2"), "AB%2");
+}
+
+#[test]
+fn refused_apps_compare_in_path_order_not_text_order() {
+    // Text order puts `/A/Foo-Bar` first (`-` sorts before `/`); `AppPath` order puts `/A/Foo` first.
+    let want = Mirrored { apps: vec!["/A/Foo/X.app".into(), "/A/Foo-Bar/Y.app".into()], ..mirrored("s") };
+    let last =
+        Mirrored { apps: vec!["/A/Foo/X.app".into()], refused: vec!["/A/Foo-Bar/Y.app".into()], ..mirrored("s") };
+    assert!(same(&last, &want));
+    let other = Mirrored { refused: vec!["/A/Foo-Bar/Z.app".into()], ..last };
+    assert!(!same(&other, &want));
+    assert!(same(&want, &want) && !same(&mirrored("s"), &want));
 }

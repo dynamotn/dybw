@@ -144,12 +144,19 @@ pub fn read(file: &Path) -> std::io::Result<Report> {
 
 /// The report; an empty one when there is none, or it cannot be read (logged).
 pub(crate) fn load(file: &Path) -> Report {
-    read(file).unwrap_or_else(|e| {
-        if e.kind() != std::io::ErrorKind::NotFound {
+    load_checked(file).0
+}
+
+/// [`load`], and whether the report exists but could not be read (so it should be written again).
+pub(crate) fn load_checked(file: &Path) -> (Report, bool) {
+    match read(file) {
+        Ok(report) => (report, false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Report::default(), false),
+        Err(e) => {
             tracing::warn!(file = %file.display(), "the Keychain mirror's report is not read: {e}");
+            (Report::default(), true)
         }
-        Report::default()
-    })
+    }
 }
 
 pub(crate) fn save(file: &Path, report: &Report) -> std::io::Result<()> {
@@ -291,11 +298,12 @@ fn want(m: MarkedItem, keys: &Keys, prefix: &str) -> Result<Wanted, Skip> {
 /// Whether the value is a TOTP seed: an `otpauth://` or `steam://` URI, or the item's own TOTP key however it is
 /// written ([`seed`]).
 fn totp_seed(m: &MarkedItem, keys: &Keys) -> bool {
-    let Ok(text) = std::str::from_utf8(&m.value) else { return false };
-    let scheme = |p: &str| text.trim().get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
-    if scheme("otpauth://") || scheme("steam://") {
+    // On the bytes: a URI followed by bytes that are not text is still one.
+    let scheme = |p: &[u8]| m.value.trim_ascii().get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+    if scheme(b"otpauth://") || scheme(b"steam://") {
         return true;
     }
+    let Ok(text) = std::str::from_utf8(&m.value) else { return false };
     let mine = seed(text);
     let own = |data: &Data| matches!(data, Data::Login(l) if l.totp.as_deref().is_some_and(|t| seed(t) == mine));
     !mine.is_empty() && crate::read::open_with(&m.cipher, &keys.user, &keys.orgs).is_ok_and(|item| own(&item.data))
@@ -308,15 +316,36 @@ fn seed(text: &str) -> Zeroizing<String> {
     let scheme = |p: &str| text.get(..p.len()).filter(|h| h.eq_ignore_ascii_case(p)).map(|_| p.len());
     let body = if let Some(n) = scheme("otpauth://") {
         let query = text.get(n..).unwrap_or_default().split_once('?').map_or("", |(_, q)| q);
-        query.split('&').find_map(|kv| kv.strip_prefix("secret=")).unwrap_or_default()
+        let mut pairs = query.split('&').filter_map(|kv| kv.split_once('='));
+        percent_decoded(pairs.find(|(k, _)| k.eq_ignore_ascii_case("secret")).map_or("", |(_, v)| v))
     } else if let Some(n) = scheme("steam://") {
-        text.get(n..).unwrap_or_default()
+        Zeroizing::new(text.get(n..).unwrap_or_default().to_owned())
     } else {
-        text
+        Zeroizing::new(text.to_owned())
     };
     let mut seed: String = body.chars().filter(|c| !c.is_whitespace() && *c != '=').collect();
     seed.make_ascii_uppercase();
     Zeroizing::new(seed)
+}
+
+/// `%XX` escapes decoded, as a URI's query writes them; anything else as it is.
+fn percent_decoded(text: &str) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(Vec::with_capacity(text.len()));
+    let mut rest = text.as_bytes();
+    while let Some((&c, tail)) = rest.split_first() {
+        let hex = tail.get(..2).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (c, hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                rest = tail.get(2..).unwrap_or_default();
+            }
+            _ => {
+                out.push(c);
+                rest = tail;
+            }
+        }
+    }
+    Zeroizing::new(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// One line of the audit and the log.
@@ -463,8 +492,12 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> (Report
 /// Whether the copy `last` made is what `want` asks for: the apps the Keychain refused count as asked for, so they do
 /// not force a replace at every run.
 fn same(last: &Mirrored, want: &Mirrored) -> bool {
+    if last.refused.is_empty() {
+        return last == want;
+    }
+    // In the order `want` has: `AppPath`'s, by path component (`/A/Foo/…` before `/A/Foo-Bar/…`), not by text.
     let mut apps = [last.apps.as_slice(), last.refused.as_slice()].concat();
-    apps.sort();
+    apps.sort_by(|a, b| Path::new(a).cmp(Path::new(b)));
     Mirrored { apps, refused: Vec::new(), ..last.clone() } == *want
 }
 
