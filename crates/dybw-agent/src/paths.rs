@@ -21,6 +21,12 @@ pub struct ProfilePaths {
     /// `<state>/unlock`: the local unlock protectors kept on disk, one file each, named after it (ADR 0006): device
     /// state, never synced.
     pub unlock: PathBuf,
+    /// `<state>/keychain`: the Keychain mirror's device switch (ADR 0026), on while it is a regular file. Device
+    /// state, never `config.toml`, never synced.
+    pub keychain: PathBuf,
+    /// `<state>/keychain.json`: what the mirror last did: the copies it made (with a keyed fingerprint of each value,
+    /// never the value) and the items it skipped, with why.
+    pub keychain_report: PathBuf,
     /// `<home>/.cache/dybw/profiles/<p>`.
     pub cache: PathBuf,
 }
@@ -41,6 +47,8 @@ impl ProfilePaths {
             policy: state.join("policy.json"),
             device: state.join("devices/dybw"),
             unlock: state.join("unlock"),
+            keychain: state.join("keychain"),
+            keychain_report: state.join("keychain.json"),
             cache: home.join(".cache/dybw/profiles").join(&profile.name),
             state,
         }
@@ -94,6 +102,8 @@ mod tests {
         assert_eq!(audit_path(Path::new("/h")), Path::new("/h/.local/state/dybw/audit.log"));
         assert_eq!(p.device, Path::new("/h/.local/state/dybw/profiles/w/devices/dybw"));
         assert_eq!(p.unlock, Path::new("/h/.local/state/dybw/profiles/w/unlock"));
+        assert_eq!(p.keychain, Path::new("/h/.local/state/dybw/profiles/w/keychain"));
+        assert_eq!(p.keychain_report, Path::new("/h/.local/state/dybw/profiles/w/keychain.json"));
         assert_eq!(p.cache, Path::new("/h/.cache/dybw/profiles/w"));
     }
 

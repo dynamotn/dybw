@@ -309,6 +309,7 @@ impl Agent {
             verdict: Verdict::Denied,
             ssh: None,
             channel: None,
+            keychain: None,
         });
         Reply::Error { error: AgentError::Denied }
     }
@@ -342,6 +343,7 @@ impl Agent {
             verdict,
             ssh: None,
             channel: None,
+            keychain: None,
         });
     }
 

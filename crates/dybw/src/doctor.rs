@@ -48,6 +48,7 @@ pub fn run(
     out: &mut dyn Write,
 ) -> std::io::Result<u8> {
     let mut r = Report { out, failed: false };
+    let ai = matches!(me, Some(Caller::Ai { .. }));
     if let Some(Caller::Ai { harness, .. }) = me {
         let note = format!(
             "this runs under the AI harness {harness}; its sandbox must not be able to reach the agent socket or the \
@@ -76,7 +77,7 @@ pub fn run(
         Err(e) => r.problem("config", &format!("{e:#}"))?,
         Ok(config) => {
             r.ok("config", &config_path(&home).display().to_string())?;
-            profile_checks(env, &config, profile, &home, pinentry, &mut r)?;
+            profile_checks(env, &config, profile, &home, pinentry, ai, &mut r)?;
             ssh_checks(env, &config, &mut r)?;
         }
     }
@@ -237,6 +238,35 @@ pub(crate) fn biometric_unlock(
     r.ok("confirmations", note)
 }
 
+/// The Keychain mirror (ADR 0026, macOS): the device switch, how many copies this profile made, and each marked item
+/// skipped, with why (only its service and id for an AI-class caller, `names_only`). Read from the profile's files:
+/// the Keychain itself is not asked.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn keychain_mirror(paths: &ProfilePaths, names_only: bool, r: &mut Report<'_>) -> std::io::Result<()> {
+    use dybw_agent::keychain;
+    let on = keychain::enabled(&paths.keychain);
+    let report = match keychain::read(&paths.keychain_report) {
+        Ok(report) => report,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => keychain::Report::default(),
+        Err(e) => return r.problem("keychain mirror", &format!("{}: {e}", paths.keychain_report.display())),
+    };
+    let copies = report.copies.len();
+    match (on, copies) {
+        (true, _) => r.ok("keychain mirror", &format!("on, {copies} copies"))?,
+        (false, 0) => r.ok("keychain mirror", "off; `dybw keychain enable` copies the items marked keychain:id")?,
+        (false, _) => {
+            let note = format!("off, but {copies} copies were not removed; `dybw keychain disable` tries again");
+            r.line("warning", "keychain mirror", &note)?;
+        }
+    }
+    for skip in &report.skipped {
+        let what = format!("{} (item {})", skip.service.as_deref().unwrap_or("no service"), skip.item);
+        let note = if names_only { what } else { format!("{what}: {}", skip.reason) };
+        r.line("warning", "keychain skipped", &note)?;
+    }
+    Ok(())
+}
+
 /// When the agent last unlocked `profile` by a login password: `None` when no agent answers.
 #[cfg(target_os = "linux")]
 fn handover(env: &Env, profile: &str) -> Option<Option<u64>> {
@@ -252,6 +282,7 @@ fn profile_checks(
     profile: Option<&str>,
     home: &std::path::Path,
     pinentry: &dyn Fn(&str) -> Result<String, String>,
+    ai: bool,
     r: &mut Report<'_>,
 ) -> std::io::Result<()> {
     let profile = match config.profile(profile) {
@@ -269,11 +300,14 @@ fn profile_checks(
         let file = ProfilePaths::with(home, &profile).unlock.join("biometric");
         let touch = config.touch_id_confirm().unwrap_or(true);
         biometric_unlock(&file, dybw_peer::enclave::available(), touch, r)?;
+        keychain_mirror(&ProfilePaths::with(home, &profile), ai, r)?;
     }
     #[cfg(target_os = "linux")]
     {
         let file = ProfilePaths::with(home, &profile).unlock.join("login");
         login_unlock(&file, dybw_peer::keyring::readable(), &|| handover(env, &profile.name), r)?;
+        // No Keychain here: the mirror is macOS only.
+        let _ = ai;
     }
     let file = ProfilePaths::with(home, &profile).policy;
     let shown = file.display();

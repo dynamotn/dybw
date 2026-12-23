@@ -21,6 +21,7 @@ fn event(caller: Caller, verdict: Verdict) -> AuditEvent {
         verdict,
         ssh: None,
         channel: None,
+        keychain: None,
     }
 }
 
@@ -45,6 +46,27 @@ fn a_confirmation_line_names_where_it_was_answered() {
     let text = serde_json::to_string(&line).unwrap();
     assert!(text.contains("\"channel\":\"touch-id\""), "{text}");
     assert_eq!(entry_of(&event(tool(), Verdict::Granted)).channel, None);
+}
+
+#[test]
+fn a_keychain_line_names_the_copy_cleaned_and_cut_and_other_lines_do_not() {
+    let detail = KeychainAudit {
+        service: Some("svc\none".into()),
+        account: Some("me".into()),
+        apps: vec!["/Applications/A.app".into()],
+        dropped: vec![format!("/{} (no such file)", "x".repeat(300))],
+        reason: Some("reprompt".into()),
+    };
+    let added =
+        AuditEvent { op: "keychain-add", kind: None, keychain: Some(detail), ..event(tool(), Verdict::Confirmed) };
+    let line = entry_of(&added).keychain.unwrap();
+    assert_eq!((line.service.as_deref(), line.account.as_deref()), (Some("svc\u{fffd}one"), Some("me")));
+    assert_eq!((line.apps, line.reason.as_deref()), (vec!["/Applications/A.app".to_owned()], Some("reprompt")));
+    assert_eq!(line.dropped[0].chars().count(), 200, "cut like every other string");
+    let text = serde_json::to_string(&entry_of(&added)).unwrap();
+    assert!(text.contains("\"keychain\":{\"service\""), "{text}");
+    let plain = serde_json::to_string(&entry_of(&event(tool(), Verdict::Granted))).unwrap();
+    assert!(!plain.contains("keychain"), "{plain}");
 }
 
 #[test]
@@ -99,6 +121,7 @@ fn a_decision_is_one_json_line_without_a_value_or_a_name() {
             dest: None,
             forwarded: None,
             channel: None,
+            keychain: None,
         }
     );
     assert!(!text.contains("\"key\"") && !text.contains("\"forwarded\""), "no SSH fields on other lines: {text}");

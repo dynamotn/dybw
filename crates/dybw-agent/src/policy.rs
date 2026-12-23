@@ -87,6 +87,25 @@ pub struct AuditEvent {
     pub ssh: Option<SignAudit>,
     /// Where the user answered a confirmation: `touch-id` or `pinentry`; `None` when nobody was asked.
     pub channel: Option<&'static str>,
+    /// For the Keychain mirror (`keychain-*`): what the copy is and why; never its value.
+    pub keychain: Option<KeychainAudit>,
+}
+
+/// What a Keychain mirror line adds (ADR 0026): the copy's service, account and apps, the apps left out of its access
+/// list, and why it was skipped or removed. Never the value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeychainAudit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<String>,
+    /// `keychain:app` paths refused (not an `.app` bundle) or that the Keychain would not trust.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// What an SSH signature's audit line adds: never the data signed.

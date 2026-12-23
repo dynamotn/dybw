@@ -33,6 +33,7 @@ use crate::ssh::{self, Key, SshError};
 use crate::ssh_agent::SignContext;
 
 mod biometric;
+mod keychain;
 mod login;
 mod pin;
 mod sign;
@@ -196,8 +197,27 @@ pub enum Cmd {
         caller: Caller,
         why: String,
     },
+    /// `dybw keychain enable`: turn the Keychain mirror's device switch on (ADR 0026); an unlocked profile is mirrored
+    /// right after. Refused to any caller but a named invoker.
+    KeychainEnable {
+        caller: Caller,
+    },
+    /// `dybw keychain disable`: turn the switch off and delete every copy this profile made. Refused to any caller but
+    /// a named invoker.
+    KeychainDisable {
+        caller: Caller,
+    },
+    /// `dybw keychain list`: the switch and what was mirrored, sent on `out`; with `names_only` (an AI-class caller)
+    /// no account or app of any copy.
+    KeychainList {
+        names_only: bool,
+        out: oneshot::Sender<crate::keychain::Listing>,
+    },
     /// Lock and end the thread.
     Exit,
+    /// Test only: wait for the login, unlock, sync or mirror run in flight, then answer.
+    #[cfg(test)]
+    Settle,
     /// Test only: how many items this worker has opened.
     #[cfg(test)]
     Opens,
@@ -223,6 +243,12 @@ enum Long {
     Purge(Caller, Recheck),
     SshConfirm(Caller, Key, SignContext),
     SshUnlock(Caller, String),
+    KeychainEnable(Caller),
+    KeychainDisable(Caller),
+    /// A Keychain mirror run, after an unlock or a sync.
+    Mirror,
+    #[cfg(test)]
+    Settle,
     #[cfg(test)]
     Panic,
 }
@@ -259,6 +285,8 @@ struct State {
     pin: Option<dybw_core::profile::protector::ProtectorBlob>,
     /// Unix seconds of the last unlock by a login password `pam_bwss` handed over.
     handover: Option<u64>,
+    /// An unlock or a sync happened: the Keychain mirror runs once the command that did it ends.
+    mirror_due: bool,
 }
 
 /// Most per-process grants kept; the oldest goes first.
@@ -271,6 +299,8 @@ struct Shared {
     op: tokio::sync::Mutex<()>,
     /// One confirmation on the screen at a time: a second request waits for the first answer.
     asking: tokio::sync::Mutex<()>,
+    /// One Keychain mirror run or removal at a time, held on the blocking thread that calls the Keychain.
+    keychain: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 /// The `Send` handle to a profile's worker thread.
@@ -377,6 +407,10 @@ fn on_msg<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, Msg { cmd, 
     let long = match cmd {
         Cmd::Status => return quick(reply, status(shared, ctx)),
         Cmd::Protectors { names_only } => return quick(reply, pin::list(shared, ctx, names_only)),
+        Cmd::KeychainList { names_only, out } => {
+            let _ = out.send(keychain::list(ctx, names_only));
+            return quick(reply, Reply::Done);
+        }
         Cmd::UnlockRemove { protector, caller } => return quick(reply, pin::remove(shared, ctx, &caller, &protector)),
         Cmd::IdleCheck => {
             idle_check(shared, ctx, now);
@@ -421,6 +455,10 @@ fn on_msg<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, Msg { cmd, 
         Cmd::Purge { caller, still } => Long::Purge(caller, still),
         Cmd::SshConfirm { caller, key, ctx } => Long::SshConfirm(caller, key, ctx),
         Cmd::SshUnlock { caller, why } => Long::SshUnlock(caller, why),
+        Cmd::KeychainEnable { caller } => Long::KeychainEnable(caller),
+        Cmd::KeychainDisable { caller } => Long::KeychainDisable(caller),
+        #[cfg(test)]
+        Cmd::Settle => Long::Settle,
         #[cfg(test)]
         Cmd::Opens => {
             return quick(reply, Reply::Value { value: dybw_proto::Secret::new(read::OPENS.get().to_string()) });
@@ -499,7 +537,7 @@ fn spawn<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, long: Long, 
     };
     let work = tokio::task::spawn_local(run_long(shared.clone(), host.clone(), ctx.clone(), long, reply.is_some()));
     shared.state.borrow_mut().inflight.insert(id, work.abort_handle());
-    let shared = shared.clone();
+    let (shared, host, ctx) = (shared.clone(), host.clone(), ctx.clone());
     tokio::task::spawn_local(async move {
         let answer = match work.await {
             Ok(answer) => answer,
@@ -511,6 +549,10 @@ fn spawn<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, long: Long, 
             }
         };
         shared.state.borrow_mut().inflight.remove(&id);
+        // Queued before the answer goes: whatever the caller does next finds the run ahead of it.
+        if std::mem::take(&mut shared.state.borrow_mut().mirror_due) {
+            spawn(&shared, &host, &ctx, Long::Mirror, None);
+        }
         if let Some(reply) = reply {
             let _ = reply.send(answer);
         }
@@ -526,6 +568,8 @@ async fn run_long<H: Host>(shared: Rc<Shared>, host: Rc<H>, ctx: Rc<Ctx>, long: 
             // A new login is a new account session: a PIN enrolled before it is not carried over (ADR 0006).
             if done.is_ok() {
                 pin::drop_all(&shared, &ctx, &caller, "a new login");
+                // So are the Keychain copies, and the switch: a new account session turns the mirror on again.
+                let _ = keychain::clear(&shared, &*host, &ctx, &caller, "a new login").await;
             }
             outcome(done)
         }
@@ -543,6 +587,14 @@ async fn run_long<H: Host>(shared: Rc<Shared>, host: Rc<H>, ctx: Rc<Ctx>, long: 
         Long::Purge(caller, still) => purge(&shared, &*host, &ctx, &caller, &still).await,
         Long::SshConfirm(caller, key, sign) => sign::confirm(&shared, &*host, &ctx, &caller, &key, &sign).await,
         Long::SshUnlock(caller, why) => sign::unlock(&shared, &*host, &ctx, &caller, &why).await,
+        Long::KeychainEnable(caller) => keychain::enable(&shared, &ctx, &caller),
+        Long::KeychainDisable(caller) => keychain::disable(&shared, &*host, &ctx, &caller).await,
+        Long::Mirror => keychain::mirror(&shared, &*host, &ctx).await,
+        #[cfg(test)]
+        Long::Settle => {
+            let _op = shared.op.lock().await;
+            Reply::Done
+        }
         #[cfg(test)]
         Long::Panic => panic!("task panic for a test"),
     }
@@ -730,6 +782,7 @@ fn audit_via(
         verdict,
         ssh: None,
         channel,
+        keychain: None,
     });
 }
 
@@ -1124,6 +1177,7 @@ async fn purge<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, caller: &Caller, s
         st.ssh_held.clear();
     }
     pin::drop_all(shared, ctx, caller, "the profile was purged");
+    let _ = keychain::clear(shared, host, ctx, caller, "the profile was purged").await;
     let removed = match std::fs::remove_dir_all(&ctx.paths.cache) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
@@ -1205,6 +1259,7 @@ fn opened(shared: &Shared, session: Session) {
     // The idle timeout runs from the answer, not from a request that waited on the user.
     st.last_used = st.seen;
     st.slot = Some(session);
+    st.mirror_due = true;
 }
 
 /// Fetch `/sync`, keep it as the offline copy and show it to the vault. `wait` is false for the periodic sync, which
@@ -1233,12 +1288,14 @@ async fn sync<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, wait: bool) -> Repl
     Reply::Done
 }
 
-/// Keep a fresh `/sync` as the offline copy and show it to the vault.
+/// Keep a fresh `/sync` as the offline copy and show it to the vault; the Keychain mirror runs after.
 async fn install(shared: &Shared, ctx: &Ctx, sync: serde_json::Value) {
     session::save_cache(ctx, &sync).await;
     pin::after_sync(shared, ctx, &sync).await;
+    let mut st = shared.state.borrow_mut();
     // A lock cancels the task that runs this, so the slot is there; if it is not, there is no vault to show it to.
-    shared.state.borrow_mut().slot.as_mut().map(|session| session.vault.sync = sync).unwrap_or_default();
+    st.slot.as_mut().map(|session| session.vault.sync = sync).unwrap_or_default();
+    st.mirror_due = true;
 }
 
 #[cfg(test)]

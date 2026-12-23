@@ -10,6 +10,7 @@ pub mod device;
 pub mod handover;
 pub mod hardening;
 pub mod host;
+pub mod keychain;
 pub mod paths;
 pub mod policy;
 pub mod pwgen;
@@ -27,6 +28,8 @@ pub mod worker;
 mod biometric_tests;
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod keychain_tests;
 #[cfg(test)]
 mod pin_tests;
 #[cfg(test)]

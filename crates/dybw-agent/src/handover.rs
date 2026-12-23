@@ -138,6 +138,7 @@ impl Agent {
                 verdict: Verdict::Confirmed,
                 ssh: None,
                 channel: None,
+                keychain: None,
             });
         }
     }

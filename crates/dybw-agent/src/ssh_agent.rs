@@ -207,6 +207,7 @@ pub(crate) fn sign_event(caller: &Caller, key: &Key, ctx: &SignContext, verdict:
             client: ctx.client.clone(),
         }),
         channel: None,
+        keychain: None,
     }
 }
 
@@ -357,6 +358,7 @@ impl SshAgent {
             verdict,
             ssh: Some(SignAudit { key, client: who.client.clone(), ..SignAudit::default() }),
             channel: None,
+            keychain: None,
         });
     }
 

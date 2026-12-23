@@ -1,7 +1,8 @@
-//! What a profile worker needs from the machine: an HTTP client, the pinentry, and the Secure Enclave and Touch ID
-//! (macOS). The real host is the one in `dybw-native` and `dybw-peer`; tests plug in a fake, so no test touches the
+//! What a profile worker needs from the machine: an HTTP client, the pinentry, the Secure Enclave and Touch ID, and the
+//! login Keychain (macOS). The real host is the one in `dybw-native` and `dybw-peer`; tests plug in a fake, so no test touches the
 //! network, a screen or a sensor.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use dybw_core::ports::{Http, PortError};
@@ -9,6 +10,7 @@ use dybw_native::config::Trust;
 use dybw_native::ports::http::HttpPort;
 use dybw_native::prompter::{Confirm, PromptError, Prompter, SESSION_ENV};
 use dybw_peer::enclave::{self, Confirm as TouchId, Created, Policy, PublicKey, Wrapped};
+use dybw_peer::keychain::Keychain;
 use zeroize::Zeroizing;
 
 /// How long the user has to answer one pinentry question.
@@ -51,6 +53,9 @@ pub trait Host: Send + 'static {
     /// A yes or no by Touch ID ([`enclave::confirm`]); `Unavailable` too when confirmations by Touch ID are off
     /// (`[agent] touch_id_confirm = false`).
     async fn touch_id(&self, reason: String) -> TouchId;
+    /// The login Keychain the mirror writes its copies to (ADR 0026); every call `Unavailable` off macOS. Its calls
+    /// block (a Keychain prompt can wait on the user): the worker makes them off its own thread.
+    fn keychain(&self) -> Arc<dyn Keychain>;
 }
 
 /// The real host: `HttpPort` and a trusted pinentry. A pinentry that fails the trust rule is kept as text and
@@ -133,6 +138,10 @@ impl Host for RealHost {
         } else {
             TouchId::Unavailable
         }
+    }
+
+    fn keychain(&self) -> Arc<dyn Keychain> {
+        Arc::new(dybw_peer::keychain::System)
     }
 }
 
@@ -233,6 +242,8 @@ pub(crate) mod fake {
         pub reasons: Vec<String>,
         /// The access control of every Secure Enclave key made: `biometryAny`, and an Apple Watch.
         pub created: Vec<(bool, bool)>,
+        /// The in-memory Keychain the mirror writes to.
+        pub keychain: Arc<dybw_peer::keychain::Fake>,
     }
 
     impl World {
@@ -313,6 +324,7 @@ pub(crate) mod fake {
                 touch_hangs: false,
                 reasons: Vec::new(),
                 created: Vec::new(),
+                keychain: Arc::default(),
             })))
         }
 
@@ -541,6 +553,10 @@ pub(crate) mod fake {
                 Err(_) => TouchId::Unavailable,
             }
         }
+
+        fn keychain(&self) -> Arc<dyn Keychain> {
+            self.world().keychain.clone()
+        }
     }
 
     /// The fake enclave key's handle, and the secret it wraps.
@@ -559,6 +575,14 @@ mod tests {
 
     fn trust() -> Trust {
         Trust { search: Some("/usr/bin:/bin".into()), user: me(), exe: None, home: None }
+    }
+
+    /// Never run on macOS: there it would reach the real login Keychain.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_real_hosts_keychain_is_the_unavailable_stub_off_macos() {
+        let host = RealHost::new(trust(), "/nonexistent/pinentry", false);
+        assert_eq!(host.keychain().list_ours(), Err(dybw_peer::keychain::Error::Unavailable));
     }
 
     #[tokio::test]

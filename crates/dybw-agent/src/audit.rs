@@ -1,7 +1,8 @@
 //! The audit log (ADR 0012): one JSON line per value request (`get`, `history`, `code`), write (`add`, `edit`,
 //! `remove`) or policy change, in
 //! `$XDG_STATE_HOME/dybw/audit.log`. A line names the profile, the caller (program and script, or the harness), the
-//! op, what `get` selected, the item's id and the verdict. Never a value, never an item or field name.
+//! op, what `get` selected, the item's id and the verdict; a Keychain mirror line (ADR 0026) also its service, account
+//! and apps. Never a value, never an item or field name.
 //!
 //! The file is 0600, opened append-only without following a symlink, and trusted only like `policy.json`: a regular
 //! file of this user that others cannot read. It is rotated once to `audit.log.1` at 10 MiB, so it stays bounded.
@@ -18,7 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::caller::Caller;
-use crate::policy::{Audit, AuditEvent, Verdict, shown, untrusted};
+use crate::policy::{Audit, AuditEvent, KeychainAudit, Verdict, shown, untrusted};
 
 /// Size at which the log moves to `audit.log.1`.
 pub const ROTATE_AT: u64 = 10 << 20;
@@ -61,6 +62,9 @@ pub struct Entry {
     /// For a confirmation: where the user answered it (`touch-id` or `pinentry`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    /// For the Keychain mirror (`keychain-*`): the copy's service, account and apps, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain: Option<KeychainAudit>,
 }
 
 fn verdict_name(v: Verdict) -> &'static str {
@@ -95,6 +99,13 @@ fn entry_of(event: &AuditEvent) -> Entry {
         _ => ssh.and_then(|s| s.client.parent.as_deref()),
     };
     let parent = parent.map(path);
+    let keychain = event.keychain.as_ref().map(|k| KeychainAudit {
+        service: k.service.as_deref().map(text),
+        account: k.account.as_deref().map(text),
+        apps: k.apps.iter().map(|a| text(a)).collect(),
+        dropped: k.dropped.iter().map(|a| text(a)).collect(),
+        reason: k.reason.as_deref().map(text),
+    });
     Entry {
         time: rfc3339(event.time),
         profile: text(&event.profile),
@@ -113,6 +124,7 @@ fn entry_of(event: &AuditEvent) -> Entry {
         dest: ssh.and_then(|s| s.dest.as_deref()).map(text),
         forwarded: ssh.map(|s| s.forwarded),
         channel: event.channel.map(str::to_owned),
+        keychain,
     }
 }
 

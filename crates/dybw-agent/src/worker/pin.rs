@@ -79,6 +79,7 @@ pub(super) fn audit_via(
         verdict,
         ssh: None,
         channel,
+        keychain: None,
     });
 }
 

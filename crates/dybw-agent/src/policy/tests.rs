@@ -243,6 +243,7 @@ fn the_audit_that_records_nothing_records_nothing() {
         verdict: Verdict::Denied,
         ssh: None,
         channel: None,
+        keychain: None,
     });
 }
 

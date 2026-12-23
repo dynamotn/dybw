@@ -1,0 +1,401 @@
+//! The Keychain mirror (ADR 0026, macOS): while this device's switch is on, the agent copies the vault items marked
+//! `keychain:id` into the login Keychain after each unlock and each sync, one way, through the `dybw-peer` port.
+//!
+//! - **Which items.** The `keychain` namespace's marked items only, found by the core's namespace scan (data model
+//!   §4), whose value source is §5's: a `keychain:password` field, else the login password. Never copied, whatever
+//!   the fields say, and each reported with why: an item of another type (SSH keys among them, `wrong-type`), one
+//!   that asks for the master password again (`reprompt`), a value from the notes (`note-value`), a value that is a
+//!   TOTP seed (`totp-seed`: an `otpauth://` URI, or the item's own TOTP key), and the scan's own skips. The trash
+//!   is never scanned past its flag, so a trashed item's copy goes. Organization items are copied like any other.
+//! - **The copy.** Service `keychain:id`, account `keychain:account` (else the login username), apps
+//!   `keychain:app`, one path per line; a path that is not an `.app` bundle is left out and reported, and the copy
+//!   is made without it.
+//! - **Ownership.** The port touches only copies it labelled `dybw:<cipher id>`; this profile further touches only
+//!   the copies it made itself, as its report lists them, so two profiles on one Mac never remove each other's. A
+//!   service and account another item holds is skipped and reported, and so is a copy that a foreign item came to
+//!   share.
+//! - **Hold, not delete.** A copy whose item cannot be read now (§4) or needs a newer dybw (§4.1) is kept.
+//! - **Change detection.** The report keeps each copy's service, account, apps and the core's keyed mark of its
+//!   value (§10: a fingerprint, never the value), so an unchanged item is not written again. A change made in the
+//!   Keychain itself is therefore overwritten only when the vault item changes.
+//!
+//! Two files under the profile's state directory: the switch (`keychain`), which only `enable`, `disable`, a new
+//! login and a purge write, and the report (`keychain.json`), which only the mirror and the removals write. The
+//! value never reaches a file, a log line or the audit.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use dybw_core::crypto::MarkScheme;
+use dybw_core::profile::UnlockedVault;
+use dybw_core::vault::item::Data;
+use dybw_core::vault::{
+    Encodings, IdProblem, Keys, MarkedItem, Namespace, Organizations, SkipReason, ValueSource, item_meta, scan_vault,
+};
+use dybw_native::fsutil::write_private;
+use dybw_peer::keychain::{AppPath, Error, Item, Keychain, Written};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::caller::Caller;
+use crate::policy::{Audit, AuditEvent, KeychainAudit, Verdict};
+
+/// The `keychain` namespace: `keychain:id` is the Keychain service. Its marks are only compared with themselves.
+pub const NAMESPACE: Namespace = Namespace {
+    name: "keychain",
+    encodings: Encodings::Base64,
+    id_rule: service,
+    marks: MarkScheme::Bwss,
+    features: &[],
+};
+
+/// Any non-blank service the Keychain can hold (the core trims it and refuses a blank one first).
+fn service(id: &str) -> Result<(), IdProblem> {
+    if id.contains('\0') { Err(IdProblem::Invalid) } else { Ok(()) }
+}
+
+/// Whether the device switch is on: its file is a regular file. A link, a directory or nothing reads as off.
+pub fn enabled(switch: &Path) -> bool {
+    std::fs::symlink_metadata(switch).is_ok_and(|m| m.is_file())
+}
+
+/// Turn the device switch on (a 0600 file) or off (no file).
+pub(crate) fn set_switch(switch: &Path, on: bool) -> std::io::Result<()> {
+    if on {
+        return write_private(switch, b"on\n");
+    }
+    match std::fs::remove_file(switch) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// What the mirror last did.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Report {
+    /// The copies this profile made, by cipher id (the label is `dybw:<cipher id>`).
+    #[serde(default)]
+    pub copies: BTreeMap<String, Mirrored>,
+    /// The marked items not copied, or whose copy is kept as it was, with why.
+    #[serde(default)]
+    pub skipped: Vec<Skip>,
+}
+
+/// One copy: what it was written with, never its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mirrored {
+    pub service: String,
+    pub account: String,
+    /// The apps it trusts without a prompt, as resolved and sorted.
+    pub apps: Vec<String>,
+    /// The `keychain:app` paths left out, with why.
+    #[serde(default)]
+    pub dropped: Vec<String>,
+    /// The core's keyed mark of the value (data model §10): tells a changed value without keeping it.
+    pub(crate) mark: [u8; 32],
+}
+
+/// A marked item not copied (or whose copy is kept), with why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skip {
+    /// The cipher id.
+    pub item: String,
+    /// The service, when it was read.
+    pub service: Option<String>,
+    pub reason: String,
+}
+
+impl Skip {
+    fn new(item: &str, service: Option<&str>, reason: &str) -> Self {
+        Skip { item: item.to_owned(), service: service.map(str::to_owned), reason: reason.to_owned() }
+    }
+}
+
+/// The report, or why it cannot be read; a missing one is `NotFound`.
+pub fn read(file: &Path) -> std::io::Result<Report> {
+    let text = std::fs::read(file)?;
+    serde_json::from_slice(&text).map_err(std::io::Error::other)
+}
+
+/// The report; an empty one when there is none, or it cannot be read (logged).
+pub(crate) fn load(file: &Path) -> Report {
+    read(file).unwrap_or_else(|e| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(file = %file.display(), "the Keychain mirror's report is not read: {e}");
+        }
+        Report::default()
+    })
+}
+
+pub(crate) fn save(file: &Path, report: &Report) -> std::io::Result<()> {
+    // Strings, lists and byte arrays: serializing cannot fail.
+    write_private(file, &serde_json::to_vec_pretty(report).unwrap_or_default())
+}
+
+/// What `dybw keychain list` shows: the switch, and the report. With `names_only` (an AI-class caller), no account
+/// and no app of any copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub enabled: bool,
+    pub report: Report,
+}
+
+pub(crate) fn listing(switch: &Path, report_file: &Path, names_only: bool) -> Listing {
+    let mut report = load(report_file);
+    if names_only {
+        for copy in report.copies.values_mut() {
+            copy.account.clear();
+            copy.apps.clear();
+            copy.dropped.clear();
+        }
+    }
+    Listing { enabled: enabled(switch), report }
+}
+
+/// One copy to write, made from a marked item.
+pub(crate) struct Wanted {
+    item: Item,
+    copy: Mirrored,
+}
+
+/// What one run has to do, read from the unlocked vault before any Keychain call.
+pub(crate) struct Plan {
+    wanted: Vec<Wanted>,
+    skipped: Vec<Skip>,
+    /// Ciphers whose copy is kept as it is, with why: unreadable now (§4), or for a newer dybw (§4.1).
+    held: BTreeMap<String, String>,
+    /// Every cipher of the vault, and whether it is in the trash.
+    ciphers: BTreeMap<String, bool>,
+}
+
+/// Scan the vault for the namespace's marked items and decrypt only those (data model §4).
+pub(crate) fn plan(vault: &mut UnlockedVault) -> Plan {
+    let UnlockedVault { keys, sync, .. } = vault;
+    let keys = keys.for_namespace(&NAMESPACE);
+    let scanned = scan_vault(sync, &NAMESPACE, keys, &Organizations::All);
+    let mut skipped: Vec<Skip> = scanned.skipped.iter().map(|(id, why)| Skip::new(id, None, why.code())).collect();
+    let mut held: BTreeMap<String, String> =
+        scanned.uninspectable.iter().map(|(id, why)| (id.clone(), format!("cannot be read ({why:?})"))).collect();
+    let newer = scanned.skipped.iter().filter(|(_, why)| *why == SkipReason::NewerFormat);
+    held.extend(newer.map(|(id, why)| (id.clone(), why.code().to_owned())));
+    for d in &scanned.duplicates {
+        skipped.extend(d.left.iter().map(|id| Skip::new(id, Some(&d.id), &format!("duplicate of {}", d.kept))));
+    }
+    let mut wanted = Vec::new();
+    for item in scanned.items {
+        match want(item, keys) {
+            Ok(w) => wanted.push(w),
+            Err(skip) => skipped.push(skip),
+        }
+    }
+    let all = sync.get("ciphers").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let id = |c: &Value| c.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let ciphers = all.iter().map(|c| (id(c), c.get("deletedDate").is_some_and(|d| !d.is_null()))).collect();
+    Plan { wanted, skipped, held, ciphers }
+}
+
+/// The copy of a marked item, or why it is not made. The value moves into the copy, never cloned.
+fn want(m: MarkedItem, keys: &Keys) -> Result<Wanted, Skip> {
+    let skip = |why: &str| Skip::new(&m.cipher_id, Some(&m.id), why);
+    if m.cipher.get("reprompt").and_then(Value::as_u64).is_some_and(|n| n != 0) {
+        return Err(skip("reprompt"));
+    }
+    if matches!(m.source, ValueSource::Notes | ValueSource::NoteBody) {
+        return Err(skip("note-value"));
+    }
+    if totp_seed(&m, keys) {
+        return Err(skip("totp-seed"));
+    }
+    let field = |name: &str| m.tool_fields.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    let account = match field("keychain:account") {
+        Some(account) => account.to_owned(),
+        None => item_meta(&m, keys).username.map(|u| u.as_str().to_owned()).unwrap_or_default(),
+    };
+    let (mut apps, mut dropped) = (Vec::new(), Vec::new());
+    for line in field("keychain:app").unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()) {
+        match AppPath::new(Path::new(line)) {
+            Ok(app) => apps.push(app),
+            Err(why) => dropped.push(format!("{line} ({why})")),
+        }
+    }
+    apps.sort();
+    apps.dedup();
+    let shown = apps.iter().map(|a| a.as_path().to_string_lossy().into_owned()).collect();
+    let copy = Mirrored { service: m.id.clone(), account: account.clone(), apps: shown, dropped, mark: m.mark };
+    let MarkedItem { cipher_id, id, value, .. } = m;
+    Ok(Wanted { item: Item { id: cipher_id, service: id, account, value, apps }, copy })
+}
+
+/// Whether the value is a TOTP seed: an `otpauth://` URI, or the item's own TOTP key.
+fn totp_seed(m: &MarkedItem, keys: &Keys) -> bool {
+    let value = m.value.trim_ascii();
+    if value.get(..10).is_some_and(|p| p.eq_ignore_ascii_case(b"otpauth://")) {
+        return true;
+    }
+    let own =
+        |data: &Data| matches!(data, Data::Login(l) if l.totp.as_deref().is_some_and(|t| t.trim().as_bytes() == value));
+    crate::read::open_with(&m.cipher, &keys.user, &keys.orgs).is_ok_and(|item| own(&item.data))
+}
+
+/// One line of the audit and the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Event {
+    pub(crate) op: &'static str,
+    pub(crate) item: Option<String>,
+    pub(crate) verdict: Verdict,
+    pub(crate) detail: KeychainAudit,
+}
+
+impl Event {
+    fn on(op: &'static str, item: &str, copy: &Mirrored, verdict: Verdict, reason: Option<String>) -> Self {
+        let detail = KeychainAudit {
+            service: Some(copy.service.clone()),
+            account: Some(copy.account.clone()),
+            apps: copy.apps.clone(),
+            dropped: copy.dropped.clone(),
+            reason,
+        };
+        Event { op, item: Some(item.to_owned()), verdict, detail }
+    }
+
+    fn skip(skip: &Skip) -> Self {
+        let detail = KeychainAudit {
+            service: skip.service.clone(),
+            reason: Some(skip.reason.clone()),
+            ..KeychainAudit::default()
+        };
+        Event { op: "keychain-skip", item: Some(skip.item.clone()), verdict: Verdict::Denied, detail }
+    }
+}
+
+/// Delete the copy of `id`, made as `copy`: kept in `copies` when the Keychain refuses (a later run tries again).
+fn remove(kc: &dyn Keychain, (id, copy): (&String, &Mirrored), reason: String, out: (&mut Copies, &mut Vec<Event>)) {
+    let (copies, events) = out;
+    match kc.delete(id) {
+        Ok(()) | Err(Error::NotFound) => {
+            events.push(Event::on("keychain-remove", id, copy, Verdict::Confirmed, Some(reason)))
+        }
+        Err(e) => {
+            let reason = Some(format!("{reason}; not removed: {e}"));
+            events.push(Event::on("keychain-remove", id, copy, Verdict::Failed, reason));
+            copies.insert(id.clone(), copy.clone());
+        }
+    }
+}
+
+type Copies = BTreeMap<String, Mirrored>;
+
+/// Why a copy whose item is no longer wanted goes.
+fn gone(ciphers: &BTreeMap<String, bool>, id: &str) -> &'static str {
+    match ciphers.get(id) {
+        Some(true) => "trashed",
+        Some(false) => "unmarked",
+        None => "deleted",
+    }
+}
+
+/// Bring the Keychain in line with `plan`: remove this profile's copies whose item is gone, unmarked or excluded
+/// (first, so a service they free is not refused below), write the new and changed ones, and leave what another item
+/// holds alone. The new report, and what to audit: every write and removal, and each skip not reported last time.
+pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> (Report, Vec<Event>) {
+    let listed = match kc.list_ours() {
+        Ok(listed) => listed,
+        Err(e) => {
+            let skip = Skip { item: String::new(), service: None, reason: format!("the Keychain cannot be read: {e}") };
+            return (last.clone(), vec![Event { item: None, ..Event::skip(&skip) }]);
+        }
+    };
+    let Plan { wanted, mut skipped, held, ciphers } = plan;
+    let (mut copies, mut events) = (Copies::new(), Vec::new());
+    let ids: BTreeSet<&str> = wanted.iter().map(|w| w.item.id.as_str()).collect();
+    for (id, copy) in last.copies.iter().filter(|(id, _)| !ids.contains(id.as_str())) {
+        if let Some(why) = held.get(id) {
+            if !skipped.iter().any(|s| s.item == *id) {
+                skipped.push(Skip::new(id, Some(&copy.service), &format!("{why}; its copy is kept")));
+            }
+            copies.insert(id.clone(), copy.clone());
+            continue;
+        }
+        let reason =
+            skipped.iter().find(|s| s.item == *id).map_or_else(|| gone(&ciphers, id).to_owned(), |s| s.reason.clone());
+        remove(kc, (id, copy), reason, (&mut copies, &mut events));
+    }
+    for Wanted { item, copy } in wanted {
+        let there = listed.iter().any(|e| e.id == item.id && e.service == copy.service && e.account == copy.account);
+        if there && last.copies.get(&item.id) == Some(&copy) {
+            if kc.count(&copy.service, &copy.account).is_ok_and(|n| n > 1) {
+                let why = "another Keychain item came to share its service and account; its copy is kept";
+                skipped.push(Skip::new(&item.id, Some(&copy.service), why));
+            }
+            copies.insert(item.id, copy);
+            continue;
+        }
+        match kc.upsert(&item) {
+            Ok(done) => {
+                let op = match done.written {
+                    Written::Added => "keychain-add",
+                    Written::Updated => "keychain-update",
+                    Written::Replaced => "keychain-replace",
+                };
+                let mut event = Event::on(op, &item.id, &copy, Verdict::Confirmed, None);
+                let refused =
+                    done.dropped.iter().map(|a| format!("{} (the Keychain refused it)", a.as_path().display()));
+                event.detail.dropped.extend(refused);
+                events.push(event);
+                copies.insert(item.id, copy);
+            }
+            Err(lost @ Error::LostCopy(_)) => {
+                events.push(Event::on("keychain-lost", &item.id, &copy, Verdict::Failed, Some(lost.to_string())));
+            }
+            Err(e) => {
+                skipped.push(Skip::new(&item.id, Some(&copy.service), &e.to_string()));
+                // Nothing was touched: an older copy is still there.
+                copies.extend(last.copies.get(&item.id).map(|old| (item.id.clone(), old.clone())));
+            }
+        }
+    }
+    events.extend(skipped.iter().filter(|s| !last.skipped.contains(s)).map(Event::skip));
+    (Report { copies, skipped }, events)
+}
+
+/// A mirror run of `plan` (`None`: the profile was locked), for the Keychain lock's thread. The switch is read again
+/// there: a removal may have turned it off, and queued its own job, while this one waited for the lock.
+pub(crate) fn job(plan: Option<Plan>, switch: PathBuf) -> impl FnOnce(&dyn Keychain, &Report) -> (Report, Vec<Event>) {
+    move |kc, last| match plan {
+        Some(plan) if enabled(&switch) => reconcile(kc, plan, last),
+        _ => (last.clone(), Vec::new()),
+    }
+}
+
+/// Delete every copy this profile made (`disable`, a new login, a purge); a copy the Keychain will not delete stays in
+/// the report, so the next removal tries again. Nothing is asked of the Keychain when there is no copy.
+pub(crate) fn clear(kc: &dyn Keychain, last: &Report, why: &str) -> (Report, Vec<Event>) {
+    let (mut copies, mut events) = (Copies::new(), Vec::new());
+    for copy in &last.copies {
+        remove(kc, copy, why.to_owned(), (&mut copies, &mut events));
+    }
+    (Report { copies, skipped: Vec::new() }, events)
+}
+
+/// Log and audit `events` for `profile`, under `caller` (the agent itself for a mirror run).
+pub(crate) fn record(audit: &dyn Audit, profile: &str, caller: &Caller, events: Vec<Event>) {
+    for Event { op, item, verdict, detail } in events {
+        let service = detail.service.as_deref();
+        tracing::info!(profile, op, item, service, reason = detail.reason.as_deref(), ?verdict, "keychain mirror");
+        audit.record(AuditEvent {
+            time: std::time::SystemTime::now(),
+            profile: profile.to_owned(),
+            caller: caller.clone(),
+            op,
+            kind: None,
+            item,
+            verdict,
+            ssh: None,
+            channel: None,
+            keychain: Some(detail),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

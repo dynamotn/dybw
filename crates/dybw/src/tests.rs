@@ -1032,6 +1032,7 @@ fn audit_event(
         verdict,
         ssh: None,
         channel: None,
+        keychain: None,
     }
 }
 
@@ -1186,6 +1187,44 @@ fn doctor_reports_the_secure_enclave_the_biometric_protector_and_touch_id_confir
     let off = doctor(true, false);
     assert!(off.contains("bound to this device and its Secure Enclave"), "{off}");
     assert!(off.contains("confirmations: the pinentry (`[agent] touch_id_confirm = false`)"), "{off}");
+}
+
+#[test]
+fn doctor_reports_the_keychain_switch_the_copies_and_the_skipped_items() {
+    let base = base();
+    write_config(base.path());
+    let config = dybw_agent::config::Config::load(&base.path().join(".config/dybw/config.toml")).unwrap();
+    let paths = dybw_agent::paths::ProfilePaths::with(base.path(), &config.profile(Some("work")).unwrap());
+    let doctor = |names_only| {
+        let mut out = vec![];
+        let mut r = crate::doctor::Report { out: &mut out, failed: false };
+        crate::doctor::keychain_mirror(&paths, names_only, &mut r).unwrap();
+        (r.failed, String::from_utf8(out).unwrap())
+    };
+    let (failed, out) = doctor(false);
+    assert!(!failed && out.contains("[ok] keychain mirror: off; `dybw keychain enable`"), "{out}");
+    std::fs::create_dir_all(&paths.state).unwrap();
+    std::fs::write(&paths.keychain_report, "not a report").unwrap();
+    let (failed, out) = doctor(false);
+    assert!(failed && out.contains("[problem] keychain mirror:"), "{out}");
+    let mark = vec![0; 32];
+    let report = serde_json::json!({
+        "copies": { "c1": { "service": "svc.one", "account": "me", "apps": [], "mark": mark } },
+        "skipped": [
+            { "item": "k1", "service": null, "reason": "wrong-type" },
+            { "item": "r1", "service": "svc.r", "reason": "reprompt" },
+        ],
+    });
+    std::fs::write(&paths.keychain_report, report.to_string()).unwrap();
+    let (failed, out) = doctor(false);
+    assert!(!failed && out.contains("[warning] keychain mirror: off, but 1 copies were not removed"), "{out}");
+    std::fs::write(&paths.keychain, "on").unwrap();
+    let (_, out) = doctor(false);
+    assert!(out.contains("[ok] keychain mirror: on, 1 copies"), "{out}");
+    assert!(out.contains("[warning] keychain skipped: no service (item k1): wrong-type"), "{out}");
+    assert!(out.contains("[warning] keychain skipped: svc.r (item r1): reprompt"), "{out}");
+    let (_, out) = doctor(true);
+    assert!(out.contains("keychain skipped: svc.r (item r1)\n") && !out.contains("reprompt"), "names only: {out}");
 }
 
 /// The `login` protector's file of profile `work` under `base`.
