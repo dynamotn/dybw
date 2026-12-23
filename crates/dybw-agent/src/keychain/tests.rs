@@ -62,7 +62,7 @@ fn plan(wanted: Vec<Wanted>) -> Plan {
 fn a_refused_removal_keeps_the_copy_and_a_refused_write_keeps_the_old_one() {
     let kc = Refusing::default();
     let last = Report { copies: [("gone".into(), mirrored("svc.gone"))].into(), skipped: vec![] };
-    let (next, events) = reconcile(&kc, plan(vec![wanted("new", "svc.new")]), &last);
+    let (next, events, _) = reconcile(&kc, plan(vec![wanted("new", "svc.new")]), &last);
     assert_eq!(next.copies.keys().collect::<Vec<_>>(), ["gone"], "kept for the next run, and nothing new");
     let refused = "the Keychain refused access";
     assert_eq!(next.skipped, [Skip::new("new", Some("svc.new"), refused)]);
@@ -74,7 +74,7 @@ fn a_refused_removal_keeps_the_copy_and_a_refused_write_keeps_the_old_one() {
     );
     // A refused write of an item that had a copy keeps the copy it had.
     let last = Report { copies: [("new".into(), mirrored("svc.old"))].into(), skipped: next.skipped };
-    let (next, events) = reconcile(&kc, plan(vec![wanted("new", "svc.new")]), &last);
+    let (next, events, _) = reconcile(&kc, plan(vec![wanted("new", "svc.new")]), &last);
     assert_eq!(next.copies["new"], mirrored("svc.old"));
     assert!(events.is_empty(), "the same skip is not reported twice: {events:?}");
 }
@@ -126,11 +126,11 @@ fn a_run_reads_the_switch_again_before_any_keychain_call() {
     kc.fail_next(Error::Denied);
     let last = Report { copies: [("c".into(), mirrored("s"))].into(), skipped: vec![] };
     let done = job(Some(plan(vec![wanted("new", "svc.new")])), switch.clone(), me())(&kc, &last);
-    assert_eq!(done, (last.clone(), vec![], true), "turned off meanwhile: nothing");
+    assert_eq!(done, (last.clone(), vec![], false), "turned off meanwhile: nothing, not even a listing");
     assert_eq!(kc.list_ours(), Err(Error::Denied), "no Keychain call");
     set_switch(&switch, true).unwrap();
-    let (next, _, _) = job(Some(plan(vec![wanted("new", "svc.new")])), switch, me())(&kc, &Report::default());
-    assert!(next.copies.contains_key("new"));
+    let (next, _, listed) = job(Some(plan(vec![wanted("new", "svc.new")])), switch, me())(&kc, &Report::default());
+    assert!(next.copies.contains_key("new") && listed);
 }
 
 #[test]

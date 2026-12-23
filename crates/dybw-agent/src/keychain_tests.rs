@@ -678,6 +678,19 @@ async fn a_report_that_does_not_parse_is_written_again_by_a_removal() {
 }
 
 #[tokio::test]
+async fn a_report_that_does_not_parse_is_kept_by_a_run_that_cannot_list_the_keychain() {
+    let ciphers = [marked("c1", "svc.one", &[])];
+    let (dir, rig) = mirrored(&ciphers).await;
+    let file = paths(dir.path(), &rig).keychain_report;
+    std::fs::write(&file, "not a report").unwrap();
+    fake(&rig).fail_next(Error::Denied);
+    sync(&rig, &ciphers).await;
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a report", "not replaced before the Keychain was listed");
+    sync(&rig, &ciphers).await;
+    assert_eq!(report(dir.path(), &rig).copies.keys().collect::<Vec<_>>(), ["c1"]);
+}
+
+#[tokio::test]
 async fn through_the_socket_only_an_attached_named_invoker_turns_the_mirror_on_or_off() {
     let dir = tempfile::tempdir().unwrap();
     let rig = rig(dir.path());

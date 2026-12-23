@@ -431,8 +431,9 @@ fn gone(ciphers: &BTreeMap<String, bool>, id: &str) -> &'static str {
 
 /// Bring the Keychain in line with `plan`: remove this profile's copies whose item is gone, unmarked or excluded
 /// (first, so a service they free is not refused below), write the new and changed ones, and leave what another item
-/// holds alone. The new report, and what to audit: every write and removal, and each skip not reported last time.
-pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> (Report, Vec<Event>) {
+/// holds alone. The new report, what to audit (every write and removal, and each skip not reported last time), and
+/// whether the Keychain was listed.
+pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> Done {
     let Plan { wanted, mut skipped, held, ciphers, prefix } = plan;
     let listed = match kc.list_ours() {
         Ok(listed) => ours(listed, &prefix),
@@ -442,7 +443,7 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> (Report
             let mut report = last.clone();
             report.skipped.retain(|s| !s.item.is_empty());
             report.skipped.push(skip);
-            return (report, events);
+            return (report, events, false);
         }
     };
     let (mut copies, mut events) = (Copies::new(), Vec::new());
@@ -496,7 +497,7 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> (Report
         }
     }
     events.extend(skipped.iter().filter(|s| !last.skipped.contains(s)).map(Event::skip));
-    (Report { copies, skipped }, events)
+    (Report { copies, skipped }, events, true)
 }
 
 /// Whether the copy `last` made is what `want` asks for: the apps the Keychain refused count as asked for, so they do
@@ -512,18 +513,17 @@ fn same(last: &Mirrored, want: &Mirrored) -> bool {
 }
 
 /// A mirror run of `plan` (`None`: the profile was locked), for the Keychain lock's thread. The switch is read again
-/// there: a removal may have turned it off, and queued its own job, while this one waited for the lock.
+/// there: a removal may have turned it off, and queued its own job, while this one waited for the lock. A run that
+/// did nothing (locked, or off) did not list the Keychain either.
 pub(crate) fn job(plan: Option<Plan>, switch: PathBuf, uid: u32) -> impl FnOnce(&dyn Keychain, &Report) -> Done {
-    move |kc, last| {
-        let (report, events) = match plan {
-            Some(plan) if enabled(&switch, uid) => reconcile(kc, plan, last),
-            _ => (last.clone(), Vec::new()),
-        };
-        (report, events, true)
+    move |kc, last| match plan {
+        Some(plan) if enabled(&switch, uid) => reconcile(kc, plan, last),
+        _ => (last.clone(), Vec::new(), false),
     }
 }
 
-/// What a job on the Keychain leaves: the new report, what to audit, and whether it knew every copy.
+/// What a job on the Keychain leaves: the new report, what to audit, and whether it listed the Keychain (so it knew
+/// every copy).
 pub(crate) type Done = (Report, Vec<Event>, bool);
 
 /// Delete every copy of `profile` (`disable`, a new login, a purge): those in the report and any other the Keychain

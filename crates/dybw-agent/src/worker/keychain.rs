@@ -35,14 +35,18 @@ async fn run<H: Host>(
         let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
         let (last, unreadable) = keychain::load_checked(&file);
         let (next, events, known) = job(&*kc, &last);
-        // An unreadable report is written again only once the Keychain was listed: written as empty before that, it
-        // would make the next removal skip a Keychain that still holds copies.
-        let saved = (next == last && !(unreadable && known)) || {
-            let saved = keychain::save(&file, &next);
-            if let Err(e) = &saved {
-                tracing::warn!(profile, "the Keychain mirror's report was not saved: {}", e.kind());
+        // An unreadable report is written again only once the Keychain was listed: written before that (as empty, or
+        // with only a skip), it would make the next removal skip a Keychain that still holds copies.
+        let saved = if unreadable && !known {
+            false
+        } else {
+            (next == last && !unreadable) || {
+                let saved = keychain::save(&file, &next);
+                if let Err(e) = &saved {
+                    tracing::warn!(profile, "the Keychain mirror's report was not saved: {}", e.kind());
+                }
+                saved.is_ok()
             }
-            saved.is_ok()
         };
         keychain::record(&*audit, &profile, &caller, events);
         (known, saved)
@@ -170,7 +174,8 @@ mod tests {
     use super::*;
     use crate::host::fake::FakeHost;
 
-    /// A run planned while the profile is locked (the lock came between its trigger and its turn) writes nothing.
+    /// A run planned while the profile is locked (the lock came between its trigger and its turn) writes nothing: not
+    /// even over a report that cannot be read, which only a run that listed the Keychain may replace.
     #[tokio::test]
     async fn a_run_on_a_locked_profile_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -186,5 +191,8 @@ mod tests {
         assert_eq!(mirror(&Shared::default(), &host, &ctx).await, Reply::Done);
         assert_eq!(fake.list_ours(), Err(dybw_peer::keychain::Error::Denied), "no Keychain call was made");
         assert!(!ctx.paths.keychain_report.exists());
+        std::fs::write(&ctx.paths.keychain_report, "not a report").unwrap();
+        assert_eq!(mirror(&Shared::default(), &host, &ctx).await, Reply::Done);
+        assert_eq!(std::fs::read(&ctx.paths.keychain_report).unwrap(), b"not a report");
     }
 }
