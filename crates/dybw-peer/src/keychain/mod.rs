@@ -3,7 +3,7 @@
 //! [`System`] writes generic passwords into the login Keychain through the Swift shim (`keychain.swift`); other
 //! systems answer [`Error::Unavailable`]. [`Fake`] (tests and the `fake` feature) keeps them in memory.
 //!
-//! Every copy carries the label `dybw:<item id>` (made here from the vault item id, never by the caller) and the
+//! Every copy carries the label `dybw:<id>` (made here from the id the agent passes, `<profile>/<item id>`) and the
 //! generic attribute `dybw`. The port only updates, replaces or deletes items carrying both; an item with the same
 //! service and account that is not that item's copy is refused with [`Error::Duplicate`]. No call ever reads a value
 //! back.

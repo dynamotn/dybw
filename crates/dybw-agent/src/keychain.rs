@@ -95,7 +95,7 @@ pub(crate) fn set_switch(switch: &Path, on: bool) -> std::io::Result<()> {
 /// What the mirror last did.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
-    /// The copies this profile made, by cipher id (the label is `dybw:<cipher id>`).
+    /// The copies this profile made, by cipher id (the label is `dybw:<profile>/<cipher id>`).
     #[serde(default)]
     pub copies: BTreeMap<String, Mirrored>,
     /// The marked items not copied, or whose copy is kept as it was, with why.
