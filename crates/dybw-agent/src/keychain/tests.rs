@@ -38,11 +38,11 @@ fn wanted(id: &str, service: &str) -> Wanted {
         value: Zeroizing::new(b"v".to_vec()),
         apps: vec![],
     };
-    Wanted { item, copy: mirrored(service) }
+    Wanted { cipher: id.into(), item: Item { id: format!("p/{id}"), ..item }, copy: mirrored(service) }
 }
 
 fn plan(wanted: Vec<Wanted>) -> Plan {
-    Plan { wanted, skipped: vec![], held: BTreeMap::new(), ciphers: BTreeMap::new() }
+    Plan { wanted, skipped: vec![], held: BTreeMap::new(), ciphers: BTreeMap::new(), prefix: prefix("p") }
 }
 
 #[test]
@@ -102,10 +102,20 @@ fn a_run_reads_the_switch_again_before_any_keychain_call() {
     // Armed: any Keychain call would take it.
     kc.fail_next(Error::Denied);
     let last = Report { copies: [("c".into(), mirrored("s"))].into(), skipped: vec![] };
-    let (next, events) = job(Some(plan(vec![wanted("new", "svc.new")])), switch.clone())(&kc, &last);
-    assert_eq!((next, events), (last.clone(), vec![]), "turned off meanwhile: nothing");
+    let done = job(Some(plan(vec![wanted("new", "svc.new")])), switch.clone())(&kc, &last);
+    assert_eq!(done, (last.clone(), vec![], true), "turned off meanwhile: nothing");
     assert_eq!(kc.list_ours(), Err(Error::Denied), "no Keychain call");
     set_switch(&switch, true).unwrap();
-    let (next, _) = job(Some(plan(vec![wanted("new", "svc.new")])), switch)(&kc, &Report::default());
+    let (next, _, _) = job(Some(plan(vec![wanted("new", "svc.new")])), switch)(&kc, &Report::default());
     assert!(next.copies.contains_key("new"));
+}
+
+#[test]
+fn a_removal_the_keychain_refuses_keeps_the_copy_for_the_next() {
+    let kc = Refusing::default();
+    let last = Report { copies: [("c".into(), mirrored("s"))].into(), skipped: vec![Skip::new("k", None, "why")] };
+    let (next, events, known) = clear(&kc, &last, "off", "p", false);
+    assert!(known);
+    assert_eq!(next, Report { skipped: vec![], ..last });
+    assert_eq!(events[0].detail.reason.as_deref(), Some("off; not removed: the Keychain refused access"));
 }

@@ -102,7 +102,7 @@ fn report(dir: &Path, rig: &Rig) -> Report {
 
 /// The value, service, account and apps of a copy.
 fn stored(rig: &Rig, id: &str) -> Option<(String, String, String, Vec<PathBuf>)> {
-    let s = fake(rig).stored(id)?;
+    let s = fake(rig).stored(&format!("work/{id}"))?;
     Some((String::from_utf8(s.value.to_vec()).unwrap(), s.service, s.account, s.apps))
 }
 
@@ -187,7 +187,7 @@ async fn copies_follow_each_change_of_the_vault() {
         line("keychain-skip", "c3", Verdict::Denied, Some("reprompt")),
     ];
     assert_eq!(audited(&rig, &mut seen), lines);
-    assert!(fake(&rig).stored("c3").is_none());
+    assert!(fake(&rig).stored("work/c3").is_none());
     ciphers[2]["reprompt"] = json!(0);
     sync(&rig, &ciphers).await;
     assert_eq!(audited(&rig, &mut seen), [line("keychain-add", "c3", Verdict::Confirmed, None)]);
@@ -231,10 +231,12 @@ async fn excluded_items_never_reach_the_keychain_and_each_says_why() {
     ];
     let (dir, rig) = mirrored(&ciphers).await;
     // Only the base64 item and the winner of the two that share a service are copied.
-    let mut ids: Vec<_> = fake(&rig).all().into_iter().map(|s| s.id.unwrap()).collect();
+    let ids: Vec<_> = fake(&rig).all().into_iter().map(|s| s.id.unwrap()).collect();
+    assert!(ids.iter().all(|id| id.starts_with("work/")), "labelled per profile: {ids:?}");
+    let mut ids: Vec<_> = ids.iter().map(|id| id.trim_start_matches("work/").to_owned()).collect();
     ids.sort();
     assert_eq!(ids, ["b1", "d1"]);
-    assert_eq!(fake(&rig).stored("b1").unwrap().value.to_vec(), [0, 1, 2]);
+    assert_eq!(fake(&rig).stored("work/b1").unwrap().value.to_vec(), [0, 1, 2]);
     let skipped: Vec<_> = report(dir.path(), &rig).skipped.into_iter().map(|s| (s.item, s.reason)).collect();
     let want = [
         ("k1", "wrong-type"),
@@ -318,7 +320,7 @@ async fn an_item_another_keychain_item_holds_is_left_alone_and_reported() {
     sync(&rig, &ciphers).await;
     let shared = "another Keychain item came to share its service and account; its copy is kept";
     assert_eq!(audited(&rig, &mut seen), [line("keychain-skip", "c2", Verdict::Denied, Some(shared))]);
-    assert!(fake(&rig).stored("c2").is_some());
+    assert!(fake(&rig).stored("work/c2").is_some());
     // A copy moved onto a service another item holds stays where it was.
     ciphers[1] = marked("c2", "svc.taken", &[]);
     sync(&rig, &ciphers).await;
@@ -340,7 +342,7 @@ async fn a_lost_copy_is_audited_and_written_again() {
     sync(&rig, &ciphers).await;
     let lost = "the old Keychain copy was removed and the new one could not be added (OSStatus -25293)";
     assert_eq!(audited(&rig, &mut seen), [line("keychain-lost", "c1", Verdict::Failed, Some(lost))]);
-    assert!(fake(&rig).stored("c1").is_none() && !report(dir.path(), &rig).copies.contains_key("c1"));
+    assert!(fake(&rig).stored("work/c1").is_none() && !report(dir.path(), &rig).copies.contains_key("c1"));
     sync(&rig, &ciphers).await;
     assert_eq!(audited(&rig, &mut seen), [line("keychain-add", "c1", Verdict::Confirmed, None)]);
 }
@@ -415,42 +417,52 @@ async fn only_a_named_invoker_turns_the_mirror_on_or_off() {
     assert!(fake(&rig).all().is_empty());
     unlock(&rig.agent, &rig.host, "work").await;
     settle(&rig).await;
-    assert!(fake(&rig).stored("c1").is_some());
+    assert!(fake(&rig).stored("work/c1").is_some());
 }
 
-#[tokio::test]
-async fn disable_removes_every_copy_this_profile_made_and_nothing_else() {
-    let ciphers = [marked("c1", "svc.one", &[]), marked("c2", "svc.two", &[])];
-    let (dir, rig) = mirrored(&ciphers).await;
-    // Another profile's copy, and a foreign item.
-    let other = dybw_peer::keychain::Item {
-        id: "other-profile".into(),
-        service: "svc.other".into(),
+fn plant(rig: &Rig, id: &str, service: &str) {
+    let item = dybw_peer::keychain::Item {
+        id: id.into(),
+        service: service.into(),
         account: "x".into(),
         value: Zeroizing::new(b"v".to_vec()),
         apps: vec![],
     };
-    fake(&rig).upsert(&other).unwrap();
+    fake(rig).upsert(&item).unwrap();
+}
+
+#[tokio::test]
+async fn disable_removes_every_copy_of_this_profile_and_nothing_else() {
+    let ciphers = [marked("c1", "svc.one", &[]), marked("c2", "svc.two", &[])];
+    let (dir, rig) = mirrored(&ciphers).await;
+    // Another profile's copy (of a cipher with the same id), a copy of ours no report lists (a run killed before it
+    // saved), and a foreign item.
+    plant(&rig, "home/c1", "svc.other");
+    plant(&rig, "work/orphan", "svc.orphan");
     fake(&rig).add_foreign("svc.foreign", "me");
     let mut seen = 0;
     audited(&rig, &mut seen);
-    // The Keychain refuses the first removal: that copy stays listed, for the next removal.
+    // A Keychain that cannot be listed: which copies there are is unknown, so the disable fails; the switch is off.
     fake(&rig).fail_next(Error::Denied);
+    assert_eq!(disable(&rig).await, Reply::Error { error: AgentError::Internal });
+    let unread = Some("the Keychain cannot be read: the Keychain refused access".to_owned());
+    let lines = [("keychain-skip", None, Verdict::Denied, unread), ("keychain-disable", None, Verdict::Failed, None)];
+    assert_eq!(audited(&rig, &mut seen), lines);
+    assert!(!paths(dir.path(), &rig).keychain.exists(), "the switch is off");
+    assert_eq!(fake(&rig).all().len(), 5);
+    // Tried again (the report still lists copies), every copy of this profile goes.
     assert_eq!(disable(&rig).await, Reply::Done);
     let why = "the mirror was turned off";
-    let refused = format!("{why}; not removed: the Keychain refused access");
     let lines = [
-        line("keychain-remove", "c1", Verdict::Failed, Some(&refused)),
+        line("keychain-remove", "c1", Verdict::Confirmed, Some(why)),
         line("keychain-remove", "c2", Verdict::Confirmed, Some(why)),
+        line("keychain-remove", "orphan", Verdict::Confirmed, Some(why)),
         ("keychain-disable", None, Verdict::Confirmed, None),
     ];
     assert_eq!(audited(&rig, &mut seen), lines);
-    assert!(!paths(dir.path(), &rig).keychain.exists(), "the switch is off");
-    assert_eq!(report(dir.path(), &rig).copies.keys().collect::<Vec<_>>(), ["c1"]);
-    assert_eq!(disable(&rig).await, Reply::Done);
-    assert_eq!(audited(&rig, &mut seen)[0], line("keychain-remove", "c1", Verdict::Confirmed, Some(why)));
     let left: Vec<_> = fake(&rig).all().into_iter().map(|s| s.service).collect();
     assert_eq!(left, ["svc.other", "svc.foreign"]);
+    assert_eq!(report(dir.path(), &rig), Report::default());
     // Off: a sync copies nothing.
     sync(&rig, &ciphers).await;
     assert_eq!(fake(&rig).all().len(), 2);
@@ -459,6 +471,29 @@ async fn disable_removes_every_copy_this_profile_made_and_nothing_else() {
     fake(&rig).fail_next(Error::Denied);
     assert_eq!(disable(&rig).await, Reply::Done);
     assert_eq!(fake(&rig).list_ours(), Err(Error::Denied));
+}
+
+#[tokio::test]
+async fn a_run_removes_copies_of_this_profile_no_report_lists_and_counts_another_profiles_as_foreign() {
+    // c2's service and account are those of another profile's copy.
+    let ciphers = [marked("c1", "svc.one", &[]), marked("c2", "svc.two", &[("keychain:account", "x")])];
+    let (dir, rig) = mirrored(&ciphers[..1]).await;
+    plant(&rig, "work/c9", "svc.nine");
+    plant(&rig, "home/c2", "svc.two");
+    plant(&rig, "home/c9", "svc.home");
+    let mut seen = 0;
+    audited(&rig, &mut seen);
+    sync(&rig, &ciphers).await;
+    let taken = "another Keychain item has this service and account";
+    let lines = [
+        line("keychain-remove", "c9", Verdict::Confirmed, Some("deleted")),
+        line("keychain-skip", "c2", Verdict::Denied, Some(taken)),
+    ];
+    assert_eq!(audited(&rig, &mut seen), lines);
+    let mut ids: Vec<_> = fake(&rig).all().into_iter().map(|s| s.id.unwrap()).collect();
+    ids.sort();
+    assert_eq!(ids, ["home/c2", "home/c9", "work/c1"], "another profile's copies are left alone");
+    assert_eq!(report(dir.path(), &rig).copies.keys().collect::<Vec<_>>(), ["c1"]);
 }
 
 #[tokio::test]
@@ -474,7 +509,7 @@ async fn a_new_login_and_a_purge_remove_the_copies_and_turn_the_switch_off() {
     assert_eq!((remove.caller, remove.keychain.unwrap().reason.as_deref()), (invoker(), Some("a new login")));
     assert_eq!(enable(&rig).await, Reply::Done);
     settle(&rig).await;
-    assert!(fake(&rig).stored("c1").is_some());
+    assert!(fake(&rig).stored("work/c1").is_some());
     rig.host.allow();
     assert_eq!(rig.agent.dispatch(Op::Purge { profile: Some("work".into()) }).await, Reply::Done);
     assert!(fake(&rig).all().is_empty() && !switch.exists());
@@ -515,9 +550,12 @@ async fn a_report_that_cannot_be_read_or_saved_still_leaves_the_audit_and_fails_
     // Read as no report: the copy is written again, in place, and that is audited though it cannot be saved.
     sync(&rig, &ciphers).await;
     assert_eq!(audited(&rig, &mut seen), [line("keychain-update", "c1", Verdict::Confirmed, None)]);
-    // Which copies there are is unknown: a disable says it failed.
+    // A disable finds the copy by its label and removes it, but says it failed: the report is not what it should be.
     assert_eq!(disable(&rig).await, Reply::Error { error: AgentError::Internal });
-    assert_eq!(audited(&rig, &mut seen), [("keychain-disable", None, Verdict::Failed, None)]);
+    let why = Some("the mirror was turned off");
+    let lines =
+        [line("keychain-remove", "c1", Verdict::Confirmed, why), ("keychain-disable", None, Verdict::Failed, None)];
+    assert_eq!(audited(&rig, &mut seen), lines);
     assert!(!paths(dir.path(), &rig).keychain.exists(), "the switch is off all the same");
-    assert!(fake(&rig).stored("c1").is_some());
+    assert!(fake(&rig).all().is_empty());
 }

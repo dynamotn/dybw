@@ -14,7 +14,7 @@ use super::pin::the_agent;
 use super::{Shared, error, internal};
 use crate::caller::Caller;
 use crate::host::Host;
-use crate::keychain::{self, Event, Listing, Report};
+use crate::keychain::{self, Listing, Report};
 use crate::policy::{AuditEvent, Verdict};
 use crate::session::Ctx;
 
@@ -25,23 +25,25 @@ async fn run<H: Host>(
     host: &H,
     ctx: &Ctx,
     caller: Caller,
-    job: impl FnOnce(&dyn Keychain, &Report) -> (Report, Vec<Event>) + Send + 'static,
-) {
+    job: impl FnOnce(&dyn Keychain, &Report) -> keychain::Done + Send + 'static,
+) -> bool {
     let (kc, one, file) = (host.keychain(), shared.keychain.clone(), ctx.paths.keychain_report.clone());
     let (audit, profile) = (ctx.audit.clone(), ctx.profile.name.clone());
     // A lock that cancels the task does not stop this thread: what it wrote is still saved and audited.
-    let _ = tokio::task::spawn_blocking(move || {
+    let done = tokio::task::spawn_blocking(move || {
         let _one = one.lock().unwrap_or_else(PoisonError::into_inner);
         let last = keychain::load(&file);
-        let (next, events) = job(&*kc, &last);
+        let (next, events, known) = job(&*kc, &last);
         if next != last
             && let Err(e) = keychain::save(&file, &next)
         {
             tracing::warn!(profile, "the Keychain mirror's report was not saved: {}", e.kind());
         }
         keychain::record(&*audit, &profile, &caller, events);
+        known
     })
     .await;
+    done.unwrap_or(false)
 }
 
 /// One mirror run, after an unlock or a sync: nothing at all, not even a scan, while the switch is off.
@@ -51,14 +53,14 @@ pub(super) async fn mirror<H: Host>(shared: &Shared, host: &H, ctx: &Ctx) -> Rep
     if !keychain::enabled(&switch) {
         return Reply::Done;
     }
-    let plan = shared.state.borrow_mut().slot.as_mut().map(|s| keychain::plan(&mut s.vault));
+    let plan = shared.state.borrow_mut().slot.as_mut().map(|s| keychain::plan(&mut s.vault, &ctx.profile.name));
     run(shared, host, ctx, the_agent(), keychain::job(plan, switch)).await;
     Reply::Done
 }
 
 /// Turn the switch off, then delete every copy this profile made (`disable`, a new login, a purge), audited under
 /// `caller` with `why`. The copies go even when the switch file cannot be removed; that, and a report that cannot be
-/// read (so which copies there are is unknown), is logged and returned.
+/// read, or a Keychain that cannot be listed (so which copies there are is unknown), is logged and returned.
 pub(super) async fn clear<H: Host>(
     shared: &Shared,
     host: &H,
@@ -66,6 +68,7 @@ pub(super) async fn clear<H: Host>(
     caller: &Caller,
     why: &'static str,
 ) -> std::io::Result<()> {
+    let was_on = keychain::enabled(&ctx.paths.keychain);
     let off = keychain::set_switch(&ctx.paths.keychain, false).inspect_err(|e| {
         tracing::warn!(profile = %ctx.profile.name, "the Keychain mirror's switch was not removed: {}", e.kind());
     });
@@ -76,8 +79,11 @@ pub(super) async fn clear<H: Host>(
     let listed = listed.inspect_err(|e| {
         tracing::warn!(profile = %ctx.profile.name, "the Keychain copies are not known, none was removed: {e}");
     });
-    run(shared, host, ctx, caller.clone(), move |kc, last| keychain::clear(kc, last, why)).await;
-    off.and(listed)
+    let profile = ctx.profile.name.clone();
+    let job = move |kc: &dyn Keychain, last: &Report| keychain::clear(kc, last, why, &profile, was_on);
+    let known = run(shared, host, ctx, caller.clone(), job).await;
+    let known = if known { Ok(()) } else { Err(std::io::Error::other("the Keychain cannot be read")) };
+    off.and(listed).and(known)
 }
 
 fn audit(ctx: &Ctx, caller: &Caller, op: &'static str, verdict: Verdict) {
