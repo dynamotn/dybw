@@ -35,7 +35,8 @@ Each one takes `-p, --profile <name>`. Only you can run `enable` and `disable`. 
 agent cannot identify, or a detached one, is refused and audited, and gets `dybw: denied (see the agent log)` with
 exit code 1. A caller is detached when its parent exited, or it was started by launchd or a subreaper (see
 [policy.md](policy.md)): nothing is left to tell who it works for, and it could be an AI agent's leftover. A
-LaunchAgent job is refused too. Run `enable` and `disable` from your own shell. On Linux, all three commands fail with "the Keychain mirror is macOS only (Linux apps read the vault through bwss)".
+LaunchAgent job is refused too. Run `enable` and `disable` from your own shell. On Linux, all three commands fail
+with "the Keychain mirror is macOS only (Linux apps read the vault through bwss)".
 
 ### `enable`
 
