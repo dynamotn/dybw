@@ -1251,6 +1251,31 @@ fn doctor_reports_the_secure_enclave_the_biometric_protector_and_touch_id_confir
     assert!(off.contains("confirmations: the pinentry (`[agent] touch_id_confirm = false`)"), "{off}");
 }
 
+/// As `dybw keychain list` shows it: only a named invoker sees why an item was skipped.
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_shows_a_skip_reason_to_a_named_invoker_only() {
+    use dybw_agent::caller::{At, Caller, Via};
+    let base = base();
+    write_config(base.path());
+    let config = dybw_agent::config::Config::load(&base.path().join(".config/dybw/config.toml")).unwrap();
+    let paths = dybw_agent::paths::ProfilePaths::with(base.path(), &config.profile(None).unwrap());
+    std::fs::create_dir_all(&paths.state).unwrap();
+    let report = serde_json::json!({ "skipped": [{ "item": "r1", "service": "svc.r", "reason": "reprompt" }] });
+    std::fs::write(&paths.keychain_report, report.to_string()).unwrap();
+    let env = env_in(base.path(), None, None);
+    let invoker =
+        Caller::Invoker { exe: "/usr/bin/x".into(), script: None, hash: s("h"), relative: false, at: At::default() };
+    let unknown = Caller::Unknown { why: s("orphan"), peer: None };
+    let ai = Caller::Ai { harness: s("claude"), via: Via::Ancestry };
+    let out = doctor_with(&env, Some(invoker), true).1;
+    assert!(out.contains("keychain skipped: svc.r (item r1): reprompt"), "{out}");
+    for me in [Some(unknown), Some(ai), None] {
+        let out = doctor_with(&env, me, true).1;
+        assert!(out.contains("keychain skipped: svc.r (item r1)\n") && !out.contains("reprompt"), "{out}");
+    }
+}
+
 #[test]
 fn doctor_reports_the_keychain_switch_the_copies_and_the_skipped_items() {
     let base = base();

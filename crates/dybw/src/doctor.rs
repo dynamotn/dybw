@@ -48,7 +48,9 @@ pub fn run(
     out: &mut dyn Write,
 ) -> std::io::Result<u8> {
     let mut r = Report { out, failed: false };
-    let ai = matches!(me, Some(Caller::Ai { .. }));
+    // As the agent lists the mirror: an AI-class caller, or one that cannot be named (it may be an AI agent), gets
+    // names only.
+    let names_only = !matches!(me, Some(Caller::Invoker { .. }));
     if let Some(Caller::Ai { harness, .. }) = me {
         let note = format!(
             "this runs under the AI harness {harness}; its sandbox must not be able to reach the agent socket or the \
@@ -77,7 +79,7 @@ pub fn run(
         Err(e) => r.problem("config", &format!("{e:#}"))?,
         Ok(config) => {
             r.ok("config", &config_path(&home).display().to_string())?;
-            profile_checks(env, &config, profile, &home, pinentry, ai, &mut r)?;
+            profile_checks(env, &config, profile, &home, pinentry, names_only, &mut r)?;
             ssh_checks(env, &config, &mut r)?;
         }
     }
@@ -239,7 +241,7 @@ pub(crate) fn biometric_unlock(
 }
 
 /// The Keychain mirror (ADR 0026, macOS): the device switch, how many copies this profile made, and each marked item
-/// skipped, with why (only its service and id for an AI-class caller, `names_only`). Read from the profile's files:
+/// skipped, with why (only its service and id for an AI-class or unknown caller, `names_only`). Read from the profile's files:
 /// the Keychain itself is not asked.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn keychain_mirror(
@@ -296,7 +298,7 @@ fn profile_checks(
     profile: Option<&str>,
     home: &std::path::Path,
     pinentry: &dyn Fn(&str) -> Result<String, String>,
-    ai: bool,
+    names_only: bool,
     r: &mut Report<'_>,
 ) -> std::io::Result<()> {
     let profile = match config.profile(profile) {
@@ -314,14 +316,14 @@ fn profile_checks(
         let file = ProfilePaths::with(home, &profile).unlock.join("biometric");
         let touch = config.touch_id_confirm().unwrap_or(true);
         biometric_unlock(&file, dybw_peer::enclave::available(), touch, r)?;
-        keychain_mirror(&ProfilePaths::with(home, &profile), env.uid, ai, r)?;
+        keychain_mirror(&ProfilePaths::with(home, &profile), env.uid, names_only, r)?;
     }
     #[cfg(target_os = "linux")]
     {
         let file = ProfilePaths::with(home, &profile).unlock.join("login");
         login_unlock(&file, dybw_peer::keyring::readable(), &|| handover(env, &profile.name), r)?;
         // No Keychain here: the mirror is macOS only.
-        let _ = ai;
+        let _ = names_only;
     }
     let file = ProfilePaths::with(home, &profile).policy;
     let shown = file.display();

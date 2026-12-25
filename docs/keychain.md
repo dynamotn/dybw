@@ -217,7 +217,8 @@ On macOS, `dybw doctor` reads the switch and the mirror's report. It never reads
 | `[problem] keychain mirror: <path>: <error>` | The report cannot be read |
 | `[warning] keychain skipped: <service> (item <id>): <reason>` | One line per skipped item; `the Keychain: …` when the Keychain could not be listed |
 
-For an AI-class caller, the skip lines leave out the reason.
+When `dybw doctor` runs as an AI-class caller, or as a caller it cannot identify, the skip lines leave out the
+reason, as `dybw keychain list` does.
 
 ## Files
 
