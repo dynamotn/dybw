@@ -31,9 +31,11 @@ here.
 | `dybw keychain disable` | Turn it off, and delete every copy the profile made |
 | `dybw keychain list` | The copies, then on stderr the switch, the apps left out and the items skipped |
 
-Each one takes `-p, --profile <name>`. Only you can run `enable` and `disable`. An AI-class caller, or a caller the
-agent cannot identify, is refused and audited, and gets `dybw: denied (see the agent log)` with exit code 1. On Linux,
-all three commands fail with "the Keychain mirror is macOS only (Linux apps read the vault through bwss)".
+Each one takes `-p, --profile <name>`. Only you can run `enable` and `disable`. An AI-class caller, a caller the
+agent cannot identify, or a detached one, is refused and audited, and gets `dybw: denied (see the agent log)` with
+exit code 1. A caller is detached when the process that ran it is gone (it was reparented to launchd): nothing is left
+to tell who it works for, and it could be an AI agent's leftover. Run `enable` and `disable` from your own shell. On
+Linux, all three commands fail with "the Keychain mirror is macOS only (Linux apps read the vault through bwss)".
 
 ### `enable`
 
@@ -139,6 +141,11 @@ Rules for the fields:
 - **A Keychain item dybw did not make is never touched.** Each copy is labelled `dybw:<profile>/<item id>` and
   carries the generic attribute `dybw`. If another Keychain item already has the same service and account, the
   vault item is skipped and the other item is left alone. Two profiles never touch each other's copies.
+- **Only the item dybw wrote is updated in place.** Any program that can write your login keychain can make an item
+  with a copy's label, generic attribute and comment, and let every app read it. So dybw keeps the Keychain's
+  persistent reference of each copy it writes, in the report, and updates a copy in place only when the item it finds
+  has that reference. Any other item with the copy's label is deleted, and the copy is added again with dybw's own
+  access list (`keychain-replace`).
 - **Encoding.** `keychain:encoding=base64` works only together with a `keychain:password` field. On the login's own
   password, the item is skipped (`encoding-on-user-source`).
 
@@ -147,7 +154,9 @@ Rules for the fields:
 The mirror remembers each copy's service, account, apps and a keyed fingerprint of its value, never the value itself.
 It writes a copy again only when one of those changes in the vault:
 
-- a new value, service or account updates the copy in place;
+- a new value, service or account updates the copy in place, when it is the item dybw last wrote (see above);
+  otherwise the copy is replaced. A copy made before dybw kept persistent references is replaced the first time it
+  is written again;
 - a new set of apps replaces the copy: it is deleted, then added again, because macOS cannot edit an access list.
   If that add fails, the item has no copy until the next run adds it (audited as `keychain-lost`).
 
@@ -170,8 +179,19 @@ reason:
 | `totp-seed` | A value that starts with `otpauth://` or `steam://` (any case), or equals the item's own TOTP key |
 | `view-password-hidden` | An organization item whose password you may not see |
 | `invalid-id` | A `keychain:id` holding a NUL (a blank one counts as no marker) |
+| `reserved-id` | A `keychain:id` the namespace reserves. The `keychain` namespace reserves none today |
 | `duplicate of <item id>` | Another item has the same `keychain:id` |
 | `encoding-on-user-source`, `unknown-encoding`, `invalid-base64`, `unknown-location` | A `keychain:encoding` or `keychain:location` the item cannot have |
+
+Two more reasons keep an existing copy as it is, rather than skipping the item:
+
+| Reason | Item |
+|--------|------|
+| `newer-format` | The item needs a newer dybw (`dybw:requires`) |
+| `cannot be read (<why>); its copy is kept` | The item cannot be read right now, for example an organization item whose key this account does not hold |
+
+`newer-format` is listed whether or not the item has a copy. An item that cannot be read is listed only when it has a
+copy; without one, it is not listed at all.
 
 Items in the trash are never read, so they are not listed; a trashed item's copy is deleted. The TOTP check compares
 the value with the item's own TOTP key after taking the `secret=` out of an `otpauth://` URI, dropping spaces and `=`
@@ -184,9 +204,10 @@ organization items.
 
 ## Audit
 
-Every change to a copy is one line in the audit log (`dybw audit`), with the item id and a `keychain` object holding
-the service, account, apps, the apps left out and the reason. The value is never logged. Reads by apps are the
-Keychain's own and are not logged.
+Every change to a copy is one line in the audit log, `~/.local/state/dybw/audit.log`. `dybw audit` shows its op,
+item id and verdict. The log file also holds a `keychain` object with the service, account, apps, the apps left out
+and the reason, which `dybw audit` does not show. The value is never logged. Reads by apps are the Keychain's own and
+are not logged.
 
 | Op | Verdict | When |
 |----|---------|------|
@@ -195,7 +216,7 @@ Keychain's own and are not logged.
 | `keychain-replace` | Confirmed | A copy deleted and added again for a new app set |
 | `keychain-remove` | Confirmed, Failed | A copy deleted, with why (`unmarked`, `trashed`, `deleted`, a skip reason, `the mirror was turned off`, `a new login`, `the profile was purged`); Failed when the Keychain refused |
 | `keychain-lost` | Failed | The old copy was deleted to change its apps, and the new one could not be added |
-| `keychain-skip` | Denied | A marked item not copied; logged once, when the skip is new |
+| `keychain-skip` | Denied | A marked item not copied; logged once, when the skip is new. Without an item id: the Keychain could not be listed. A mirror run logs that once, but a removal (`disable`, a new login, a purge) logs it on every call |
 | `keychain-enable` | Confirmed, Denied, Failed | `dybw keychain enable` |
 | `keychain-disable` | Confirmed, Denied, Failed | `dybw keychain disable` |
 | `keychain-clear` | Failed | The removal at a new login or purge did not finish |
@@ -228,7 +249,7 @@ must never be synced:
 | File | Content |
 |------|---------|
 | `keychain` | The switch: on while it exists as a 0600 regular file you own |
-| `keychain-report.json` | What the last run did: each copy's service, account, apps, apps left out and value fingerprint, and the skipped items with why. Never a value |
+| `keychain-report.json` | What the last run did: each copy's service, account, apps, apps left out, value fingerprint and the Keychain's persistent reference of it, and the skipped items with why. Never a value |
 
 ## Troubleshooting
 
@@ -268,6 +289,11 @@ mirror, and check each step both in Keychain Access and with `dybw keychain list
 
    With `--pause`, inspect `dybw-kc-probe-2` in Keychain Access. `security find-generic-password -s dybw-kc-probe-2`,
    without `-w`, should show it without printing the value.
+
+   Steps (c2) and (c3) check the persistent-reference rule. (c2) writes without the reference of the last write, as
+   for a planted item: the copy must be replaced, and the new item must get another persistent reference. If (c2)
+   fails because the reference stayed the same, an item deleted and planted again at the same service and account
+   would pass for the copy, and the rule does not protect it.
 2. Enable the mirror on one profile: `dybw keychain enable`.
 3. Mark a test login with `keychain:id` and `keychain:app`, then `dybw sync`. The copy appears, with the app on its
    access list.
