@@ -540,8 +540,10 @@ fn spawn<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, long: Long, 
         st.next_id += 1;
         st.next_id
     };
-    // A lock never cancels a `disable`: the switch must go off, and the copies with it, whatever comes after.
-    let lockable = !matches!(long, Long::KeychainDisable(_));
+    // A lock never cancels a `disable` or a purge: the switch must go off, and the copies with it, and a purge must
+    // not stop half-way (copies gone, the local copy kept). A purge locks the profile itself; the cost is that a lock
+    // no longer dismisses its question.
+    let lockable = !matches!(long, Long::KeychainDisable(_) | Long::Purge(..));
     let work = tokio::task::spawn_local(run_long(shared.clone(), host.clone(), ctx.clone(), long, reply.is_some()));
     if lockable {
         shared.state.borrow_mut().inflight.insert(id, work.abort_handle());

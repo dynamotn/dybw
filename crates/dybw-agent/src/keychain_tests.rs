@@ -610,6 +610,24 @@ async fn a_lock_does_not_cancel_a_disable() {
 }
 
 #[tokio::test]
+async fn a_lock_does_not_cancel_a_purge() {
+    let ciphers = [marked("c1", "svc.one", &[])];
+    let (dir, rig) = mirrored(&ciphers).await;
+    let worker = rig.agent.running("work").unwrap();
+    let now = crate::agent::Clock::mono(&*rig.clock);
+    // A sync that never ends holds `op`; the purge, confirmed, waits for it, then a lock comes.
+    rig.host.world().sync_hangs = true;
+    let _sync = worker.post(Cmd::Sync, now);
+    rig.host.allow();
+    let still = crate::worker::Recheck::new(|| true);
+    let purge = worker.post(Cmd::Purge { caller: invoker(), still }, now);
+    assert_eq!(work(&rig, Cmd::Lock).await, Reply::Done);
+    assert_eq!(purge.await.unwrap(), Reply::Done, "the lock cancelled the sync, not the purge");
+    let p = paths(dir.path(), &rig);
+    assert!(!p.cache.exists() && !p.keychain.exists() && fake(&rig).all().is_empty());
+}
+
+#[tokio::test]
 async fn the_listing_shows_an_ai_caller_names_only() {
     let apps = tempfile::tempdir().unwrap();
     let one = app(apps.path(), "One.app");
