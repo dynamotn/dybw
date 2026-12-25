@@ -33,9 +33,9 @@ here.
 
 Each one takes `-p, --profile <name>`. Only you can run `enable` and `disable`. An AI-class caller, a caller the
 agent cannot identify, or a detached one, is refused and audited, and gets `dybw: denied (see the agent log)` with
-exit code 1. A caller is detached when the process that ran it is gone (it was reparented to launchd): nothing is left
-to tell who it works for, and it could be an AI agent's leftover. Run `enable` and `disable` from your own shell. On
-Linux, all three commands fail with "the Keychain mirror is macOS only (Linux apps read the vault through bwss)".
+exit code 1. A caller is detached when its parent exited, or it was started by launchd or a subreaper (see
+[policy.md](policy.md)): nothing is left to tell who it works for, and it could be an AI agent's leftover. A
+LaunchAgent job is refused too. Run `enable` and `disable` from your own shell. On Linux, all three commands fail with "the Keychain mirror is macOS only (Linux apps read the vault through bwss)".
 
 ### `enable`
 
@@ -216,7 +216,7 @@ are not logged.
 | `keychain-replace` | Confirmed | A copy deleted and added again for a new app set |
 | `keychain-remove` | Confirmed, Failed | A copy deleted, with why (`unmarked`, `trashed`, `deleted`, a skip reason, `the mirror was turned off`, `a new login`, `the profile was purged`); Failed when the Keychain refused |
 | `keychain-lost` | Failed | The old copy was deleted to change its apps, and the new one could not be added |
-| `keychain-skip` | Denied | A marked item not copied; logged once, when the skip is new. Without an item id: the Keychain could not be listed. A mirror run logs that once, but a removal (`disable`, a new login, a purge) logs it on every call |
+| `keychain-skip` | Denied | A marked item not copied; logged once, when the skip is new. Without an item id: the Keychain could not be listed. A mirror run logs that once (every run while the report cannot be read either), but a removal (`disable`, a new login, a purge) logs it on every call |
 | `keychain-enable` | Confirmed, Denied, Failed | `dybw keychain enable` |
 | `keychain-disable` | Confirmed, Denied, Failed | `dybw keychain disable` |
 | `keychain-clear` | Failed | The removal at a new login or purge did not finish |
