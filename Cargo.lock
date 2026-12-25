@@ -595,6 +595,7 @@ name = "dybw-agent"
 version = "1.0.0-rc.1"
 dependencies = [
  "anyhow",
+ "base64",
  "dybw-agent",
  "dybw-core",
  "dybw-native",

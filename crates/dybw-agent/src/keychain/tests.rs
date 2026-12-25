@@ -40,6 +40,7 @@ fn mirrored(service: &str) -> Mirrored {
         dropped: vec![],
         refused: vec![],
         mark: [7; 32],
+        persistent_ref: String::new(),
     }
 }
 
@@ -50,6 +51,7 @@ fn wanted(id: &str, service: &str) -> Wanted {
         account: "me".into(),
         value: Zeroizing::new(b"v".to_vec()),
         apps: vec![],
+        persistent_ref: vec![],
     };
     Wanted { cipher: id.into(), item: Item { id: format!("p/{id}"), ..item }, copy: mirrored(service) }
 }

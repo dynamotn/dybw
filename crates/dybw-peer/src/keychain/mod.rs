@@ -7,6 +7,12 @@
 //! generic attribute `dybw`. The port only updates, replaces or deletes items carrying both; an item with the same
 //! service and account that is not that item's copy is refused with [`Error::Duplicate`]. No call ever reads a value
 //! back.
+//!
+//! Anyone who can write the login Keychain can plant an item with that label, generic attribute and comment. So a copy
+//! is updated in place only when the item found is the one the last write made: the same persistent reference
+//! (`kSecValuePersistentRef`), which [`Upserted`] hands back and the caller passes in [`Item::persistent_ref`].
+//! Anything else is replaced: every item with the label is deleted, and the copy added again with its own access
+//! list.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -96,6 +102,9 @@ pub struct Item {
     pub value: Zeroizing<Vec<u8>>,
     /// Read without a prompt, besides this program (which must update the copy).
     pub apps: Vec<AppPath>,
+    /// The persistent reference of the copy the last write made ([`Upserted::persistent_ref`]); empty when none is
+    /// known. Only that item is updated in place.
+    pub persistent_ref: Vec<u8>,
 }
 
 impl fmt::Debug for Item {
@@ -106,6 +115,7 @@ impl fmt::Debug for Item {
             .field("account", &self.account)
             .field("value", &"<redacted>")
             .field("apps", &self.apps)
+            .field("persistent_ref", &self.persistent_ref.len())
             .finish()
     }
 }
@@ -115,9 +125,10 @@ impl fmt::Debug for Item {
 pub enum Written {
     /// There was no copy.
     Added,
-    /// The copy trusted the same apps: its service, account and value were changed in place.
+    /// The copy the last write made, trusting the same apps: its service, account and value were changed in place.
     Updated,
-    /// The app list changed: the old copy was deleted and a new one added.
+    /// The app list changed, or the item found is not the one the last write made: it was deleted and a new one
+    /// added.
     Replaced,
 }
 
@@ -127,6 +138,9 @@ pub struct Upserted {
     pub written: Written,
     /// Apps the Keychain would not trust: the copy was written without them (ADR 0026), to be reported.
     pub dropped: Vec<AppPath>,
+    /// The copy's persistent reference, for the next write ([`Item::persistent_ref`]); opaque bytes, empty when the
+    /// Keychain gave none (the next write then replaces).
+    pub persistent_ref: Vec<u8>,
 }
 
 /// A copy the mirror made, as the Keychain lists it (never its value).
@@ -151,8 +165,9 @@ pub enum Owner {
 
 /// The Keychain as the mirror sees it.
 pub trait Keychain: Send + Sync {
-    /// Writes `item`'s copy, wherever its old service and account were: in place when it trusts the same apps,
-    /// otherwise replaced (an access list cannot be changed in place). [`Error::Duplicate`] when another item holds
+    /// Writes `item`'s copy, wherever its old service and account were: in place when it is the item the last write
+    /// made ([`Item::persistent_ref`]) and trusts the same apps, otherwise replaced (an access list cannot be changed
+    /// in place). [`Error::Duplicate`] when another item holds
     /// the service and account (nothing is touched); [`Error::LostCopy`] when the replace deleted the old copy and
     /// could not add the new one.
     fn upsert(&self, item: &Item) -> Result<Upserted, Error>;
@@ -244,9 +259,10 @@ const UPDATED: i32 = 1;
 const REPLACED: i32 = 2;
 const LOST: i32 = 3;
 
-/// The shim's answer to an upsert: its status, its `outcome`, and one `dropped` flag per app of `apps` (in order).
+/// The shim's answer to an upsert: its status, its `outcome`, one `dropped` flag per app of `apps` (in order), and the
+/// copy's persistent reference.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn upserted(status: i32, outcome: i32, dropped: &[u8], apps: &[AppPath]) -> Result<Upserted, Error> {
+fn upserted(status: i32, outcome: i32, dropped: &[u8], apps: &[AppPath], reference: &[u8]) -> Result<Upserted, Error> {
     if status != 0 && outcome == LOST {
         return Err(Error::LostCopy(status));
     }
@@ -257,7 +273,7 @@ fn upserted(status: i32, outcome: i32, dropped: &[u8], apps: &[AppPath]) -> Resu
         _ => Written::Added,
     };
     let dropped = apps.iter().zip(dropped).filter(|&(_, &flag)| flag != 0).map(|(app, _)| app.clone()).collect();
-    Ok(Upserted { written, dropped })
+    Ok(Upserted { written, dropped, persistent_ref: reference.to_vec() })
 }
 
 /// The shim's list: `label NUL service NUL account NUL` per copy. Anything else is dropped, and so is a copy whose
@@ -406,18 +422,22 @@ mod tests {
     fn the_shims_outcome_says_how_the_copy_was_written() {
         let dir = tempfile::tempdir().unwrap();
         let apps = [bundle(dir.path(), "A.app"), bundle(dir.path(), "B.app")];
-        let written = |written, dropped| Ok(Upserted { written, dropped });
-        assert_eq!(upserted(0, ADDED, &[0, 0], &apps), written(Written::Added, vec![]));
-        assert_eq!(upserted(0, UPDATED, &[0, 0], &apps), written(Written::Updated, vec![]));
+        let written = |written, dropped| Ok(Upserted { written, dropped, persistent_ref: b"ref".to_vec() });
+        let r = b"ref";
+        assert_eq!(upserted(0, ADDED, &[0, 0], &apps, r), written(Written::Added, vec![]));
+        assert_eq!(upserted(0, UPDATED, &[0, 0], &apps, r), written(Written::Updated, vec![]));
         // Each flag names the app at the same place in the sorted list.
-        assert_eq!(upserted(0, REPLACED, &[0, 1], &apps), written(Written::Replaced, vec![apps[1].clone()]));
-        assert_eq!(upserted(0, ADDED, &[1, 1], &apps), written(Written::Added, apps.to_vec()));
+        assert_eq!(upserted(0, REPLACED, &[0, 1], &apps, r), written(Written::Replaced, vec![apps[1].clone()]));
+        assert_eq!(upserted(0, ADDED, &[1, 1], &apps, r), written(Written::Added, apps.to_vec()));
+        // No reference given: the next write replaces.
+        let none = upserted(0, ADDED, &[0, 0], &apps, b"").unwrap();
+        assert!(none.persistent_ref.is_empty());
         // Deleted, then the add failed: the cause travels with LostCopy.
-        assert_eq!(upserted(-25293, LOST, &[0, 0], &apps), Err(Error::LostCopy(-25293)));
+        assert_eq!(upserted(-25293, LOST, &[0, 0], &apps, b""), Err(Error::LostCopy(-25293)));
         // Any other failure left the old copy (or there was none).
-        assert_eq!(upserted(-25299, ADDED, &[0, 0], &apps), Err(Error::Duplicate));
-        assert_eq!(upserted(-25293, UPDATED, &[0, 0], &apps), Err(Error::Denied));
-        assert_eq!(upserted(-25293, REPLACED, &[0, 0], &apps), Err(Error::Denied));
+        assert_eq!(upserted(-25299, ADDED, &[0, 0], &apps, b""), Err(Error::Duplicate));
+        assert_eq!(upserted(-25293, UPDATED, &[0, 0], &apps, b""), Err(Error::Denied));
+        assert_eq!(upserted(-25293, REPLACED, &[0, 0], &apps, b""), Err(Error::Denied));
         assert_eq!(
             Error::LostCopy(-25293).to_string(),
             "the old Keychain copy was removed and the new one could not be added (OSStatus -25293)"
@@ -438,6 +458,7 @@ mod tests {
             account: account.into(),
             value: Zeroizing::new(vec![1]),
             apps: vec![],
+            persistent_ref: vec![],
         };
         assert_eq!(writable(&item("id", "svc", "me")), Ok(()));
         assert_eq!(writable(&item("id", "svc", "")), Ok(()));
@@ -488,6 +509,7 @@ mod tests {
             account: "me".into(),
             value: Zeroizing::new(b"hunter2".to_vec()),
             apps: vec![],
+            persistent_ref: vec![],
         };
         let text = format!("{item:?}");
         assert!(text.contains("<redacted>") && text.contains("svc"), "{text}");
@@ -510,6 +532,7 @@ mod tests {
             account: "a".into(),
             value: Zeroizing::new(vec![1]),
             apps: vec![],
+            persistent_ref: vec![],
         };
         assert_eq!(System.upsert(&item), Err(Error::Unavailable));
         let unlistable = Item { account: "a\0b".into(), ..item };

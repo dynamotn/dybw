@@ -9,6 +9,8 @@ use super::{AppPath, Entry, Error, Item, Upserted, apps_buffer, check, parse_lis
 const LIST_CAP: usize = 64 * 1024;
 /// errSecBufferTooSmall
 const BUFFER_TOO_SMALL: i32 = -25301;
+/// Room for a copy's persistent reference; one that does not fit comes back empty (the next write replaces).
+const REF_CAP: usize = 4096;
 
 unsafe extern "C" {
     fn dybw_kc_upsert(
@@ -24,6 +26,11 @@ unsafe extern "C" {
         apps_len: isize,
         dropped: *mut u8,
         dropped_cap: isize,
+        known: *const u8,
+        known_len: isize,
+        reference: *mut u8,
+        reference_cap: isize,
+        reference_len: *mut isize,
         outcome: *mut i32,
     ) -> i32;
     fn dybw_kc_delete(label: *const u8, label_len: isize) -> i32;
@@ -46,11 +53,15 @@ pub(super) fn upsert(label: &str, item: &Item, apps: &[AppPath]) -> Result<Upser
     let value = item.value.as_slice();
     let buffer = apps_buffer(apps);
     let mut dropped = vec![0u8; apps.len()];
-    let mut outcome: i32 = 0;
+    let known = item.persistent_ref.as_slice();
+    let mut reference = vec![0u8; REF_CAP];
+    let (mut reference_len, mut outcome): (isize, i32) = (0, 0);
     let lens = (len(service)?, len(account)?, len(label)?, len(value)?, len(&buffer)?, len(&dropped)?);
+    let (known_len, reference_cap) = (len(known)?, len(&reference)?);
     // SAFETY: each input pointer is valid for reads of the length passed with it for the whole call; the shim neither
     // keeps nor writes through any of them (the value is wrapped without a copy and handed to Security). `dropped` is
-    // `lens.5` writable bytes and the shim writes at most that many; `outcome` is valid for one write.
+    // `lens.5` writable bytes and `reference` `reference_cap`, and the shim writes at most that many into each;
+    // `reference_len` and `outcome` are valid for one write each.
     let status = unsafe {
         dybw_kc_upsert(
             service.as_ptr(),
@@ -65,10 +76,16 @@ pub(super) fn upsert(label: &str, item: &Item, apps: &[AppPath]) -> Result<Upser
             lens.4,
             dropped.as_mut_ptr(),
             lens.5,
+            known.as_ptr(),
+            known_len,
+            reference.as_mut_ptr(),
+            reference_cap,
+            &mut reference_len,
             &mut outcome,
         )
     };
-    upserted(status, outcome, &dropped, apps)
+    reference.truncate(usize::try_from(reference_len).unwrap_or(0).min(REF_CAP));
+    upserted(status, outcome, &dropped, apps, &reference)
 }
 
 pub(super) fn delete(label: &str) -> Result<(), Error> {

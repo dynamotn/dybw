@@ -13,7 +13,8 @@
 //! - **Ownership.** The port touches only copies it labelled `dybw:…`; this profile's are `dybw:<profile>/<cipher
 //!   id>`, and it touches no other, so two profiles on one Mac never share or remove each other's copies. A
 //!   service and account another item holds is skipped and reported, and so is a copy that a foreign item came to
-//!   share.
+//!   share. The label can be planted by any program, so a copy is updated in place only when it is the item the
+//!   last write made (its persistent reference, kept in the report); otherwise it is replaced.
 //! - **Hold, not delete.** A copy whose item cannot be read now (§4) or needs a newer dybw (§4.1) is kept.
 //! - **Change detection.** The report keeps each copy's service, account, apps and the core's keyed mark of its
 //!   value (§10: a fingerprint, never the value), so an unchanged item is not written again. A change made in the
@@ -27,6 +28,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use dybw_core::crypto::MarkScheme;
 use dybw_core::profile::UnlockedVault;
 use dybw_core::vault::item::Data;
@@ -124,6 +127,10 @@ pub struct Mirrored {
     pub refused: Vec<String>,
     /// The core's keyed mark of the value (data model §10): tells a changed value without keeping it.
     pub(crate) mark: [u8; 32],
+    /// The Keychain's persistent reference of the item this copy was written to, base64: only that item is updated in
+    /// place (an item planted with the copy's label is replaced). Empty when none is known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) persistent_ref: String,
 }
 
 /// A marked item not copied (or whose copy is kept), with why.
@@ -217,6 +224,7 @@ fn ours(listed: Vec<Entry>, prefix: &str) -> Copies {
         dropped: vec![],
         refused: vec![],
         mark: [0; 32],
+        persistent_ref: String::new(),
     };
     listed.into_iter().filter_map(|e| Some((e.id.strip_prefix(prefix)?.to_owned(), copy(e)))).collect()
 }
@@ -299,9 +307,10 @@ fn want(m: MarkedItem, keys: &Keys, prefix: &str) -> Result<Wanted, Skip> {
         dropped,
         refused: vec![],
         mark: m.mark,
+        persistent_ref: String::new(),
     };
     let MarkedItem { cipher_id, id, value, .. } = m;
-    let item = Item { id: format!("{prefix}{cipher_id}"), service: id, account, value, apps };
+    let item = Item { id: format!("{prefix}{cipher_id}"), service: id, account, value, apps, persistent_ref: vec![] };
     Ok(Wanted { cipher: cipher_id, item, copy })
 }
 
@@ -460,7 +469,9 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> Done {
             skipped.iter().find(|s| s.item == *id).map_or_else(|| gone(&ciphers, id).to_owned(), |s| s.reason.clone());
         remove(kc, &prefix, (id, copy), reason, (&mut copies, &mut events));
     }
-    for Wanted { cipher, item, copy } in wanted {
+    for Wanted { cipher, mut item, mut copy } in wanted {
+        // The item the last write made: the one to update in place, if it is still there.
+        copy.persistent_ref = last.copies.get(&cipher).map(|old| old.persistent_ref.clone()).unwrap_or_default();
         let there = listed.get(&cipher).is_some_and(|l| l.service == copy.service && l.account == copy.account);
         if there && last.copies.get(&cipher).is_some_and(|last| same(last, &copy)) {
             if kc.count(&copy.service, &copy.account).is_ok_and(|n| n > 1) {
@@ -470,6 +481,8 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> Done {
             copies.insert(cipher, copy);
             continue;
         }
+        // One that does not decode is none: the copy is replaced.
+        item.persistent_ref = BASE64.decode(&copy.persistent_ref).unwrap_or_default();
         match kc.upsert(&item) {
             Ok(done) => {
                 let op = match done.written {
@@ -481,9 +494,9 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> Done {
                 let refused: Vec<String> = done.dropped.iter().map(|a| a.as_path().display().to_string()).collect();
                 event.detail.dropped.extend(refused.iter().map(|a| format!("{a} (the Keychain refused it)")));
                 events.push(event);
-                let mut copy = copy;
                 copy.apps.retain(|a| !refused.contains(a));
                 copy.refused = refused;
+                copy.persistent_ref = BASE64.encode(&done.persistent_ref);
                 copies.insert(cipher, copy);
             }
             Err(lost @ Error::LostCopy(_)) => {

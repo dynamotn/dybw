@@ -395,6 +395,39 @@ async fn a_lost_copy_is_audited_and_written_again() {
     assert_eq!(audited(&rig, &mut seen), [line("keychain-add", "c1", Verdict::Confirmed, None)]);
 }
 
+/// An item another program made with a copy's label (and generic attribute and comment) before the mirror ran, with
+/// an access list that lets any app read it: the value never goes into it. It is replaced by a copy with dybw's own
+/// access list, whose persistent reference the report keeps for the next update in place.
+#[tokio::test]
+async fn an_item_planted_with_the_label_of_a_copy_is_replaced_not_written_into() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(dir.path());
+    let mut ciphers = vec![marked("c1", "svc.one", &[])];
+    serve(&rig, &ciphers);
+    fake(&rig).plant("work/c1", "svc.one", "me");
+    let planted = fake(&rig).stored("work/c1").unwrap().reference;
+    assert_eq!(enable(&rig).await, Reply::Done);
+    unlock(&rig.agent, &rig.host, "work").await;
+    settle(&rig).await;
+    let mut seen = 0;
+    assert_eq!(audited(&rig, &mut seen)[1..], [line("keychain-replace", "c1", Verdict::Confirmed, None)]);
+    let copy = fake(&rig).stored("work/c1").unwrap();
+    assert_ne!(copy.reference, planted);
+    assert_eq!((String::from_utf8(copy.value.to_vec()).unwrap(), fake(&rig).all().len()), ("old-pass".into(), 1));
+    use base64::Engine as _;
+    let kept = base64::engine::general_purpose::STANDARD.encode(&copy.reference);
+    assert_eq!(report(dir.path(), &rig).copies["c1"].persistent_ref, kept);
+    // Planted again after a disable, it is replaced again; the copy dybw made is updated in place.
+    assert_eq!(disable(&rig).await, Reply::Done);
+    fake(&rig).plant("work/c1", "svc.one", "me");
+    assert_eq!(enable(&rig).await, Reply::Done);
+    settle(&rig).await;
+    assert_eq!(audited(&rig, &mut seen).last(), Some(&line("keychain-replace", "c1", Verdict::Confirmed, None)));
+    ciphers[0]["login"]["password"] = json!(enc("new-pass"));
+    sync(&rig, &ciphers).await;
+    assert_eq!(audited(&rig, &mut seen), [line("keychain-update", "c1", Verdict::Confirmed, None)]);
+}
+
 #[tokio::test]
 async fn a_keychain_error_never_fails_the_unlock_or_the_sync() {
     let dir = tempfile::tempdir().unwrap();
@@ -479,6 +512,7 @@ fn plant(rig: &Rig, id: &str, service: &str) {
         account: "x".into(),
         value: Zeroizing::new(b"v".to_vec()),
         apps: vec![],
+        persistent_ref: vec![],
     };
     fake(rig).upsert(&item).unwrap();
 }
@@ -658,9 +692,10 @@ async fn a_report_that_cannot_be_read_or_saved_still_leaves_the_audit_and_fails_
     std::fs::create_dir(&file).unwrap();
     let mut seen = 0;
     audited(&rig, &mut seen);
-    // Read as no report: the copy is written again, in place, and that is audited though it cannot be saved.
+    // Read as no report: the copy is written again, replaced since no persistent reference of it is known, and that
+    // is audited though it cannot be saved.
     sync(&rig, &ciphers).await;
-    assert_eq!(audited(&rig, &mut seen), [line("keychain-update", "c1", Verdict::Confirmed, None)]);
+    assert_eq!(audited(&rig, &mut seen), [line("keychain-replace", "c1", Verdict::Confirmed, None)]);
     // A disable finds the copy by its label and removes it, but says it failed: the report is not what it should be.
     assert_eq!(disable(&rig).await, Reply::Error { error: AgentError::Internal });
     let why = Some("the mirror was turned off");

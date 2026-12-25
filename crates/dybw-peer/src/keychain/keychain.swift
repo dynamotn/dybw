@@ -16,6 +16,11 @@
 // SecItemUpdate cannot change an access list, so each copy keeps in kSecAttrComment a tag of the apps it trusts: the
 // same tag updates the copy in place, another replaces it (delete, then add).
 //
+// Label, generic attribute and comment can all be planted by any program that writes the login Keychain, with an
+// access list that lets every app read the item. So an update in place also needs the item's persistent reference to
+// be the one the caller kept from the last write (`known`); any other item with the label is deleted and the copy
+// added again with its own access list. Each write hands back the copy's persistent reference.
+//
 // No kSecAttrAccessible: a file keychain does not enforce it (the keychain's own lock governs every item in it), and
 // together with kSecAttrAccess it may make SecItemAdd fail.
 
@@ -44,6 +49,7 @@ private func search(_ query: [String: Any]) -> ([[String: Any]], OSStatus) {
     q[kSecMatchLimit as String] = kSecMatchLimitAll
     q[kSecReturnAttributes as String] = true
     q[kSecReturnRef as String] = true
+    q[kSecReturnPersistentRef as String] = true
     q[kSecUseDataProtectionKeychain as String] = false
     var result: CFTypeRef?
     let status = SecItemCopyMatching(q as CFDictionary, &result)
@@ -116,18 +122,30 @@ private func trusted(
     return (list, tag, errSecSuccess)
 }
 
-/// Writes the copy labelled `label`: updates it in place when it trusts the same apps, otherwise replaces (or adds)
-/// it. Refuses (errSecDuplicateItem) when the service and account belong to any other item. `outcome` says which
-/// write was made (ADDED, UPDATED, REPLACED), or LOST when the old copy was deleted and the add then failed;
-/// `dropped` flags each app path that Security refused.
+/// Writes `reference` (at most `cap` bytes) and its length to `len`; one that does not fit is left out (length 0),
+/// so the next write replaces the copy rather than trusting a truncated reference.
+private func put(_ data: Data?, _ reference: UnsafeMutablePointer<UInt8>, _ cap: Int, _ len: UnsafeMutablePointer<Int>) {
+    guard let data, data.count <= cap else { return }
+    data.copyBytes(to: reference, count: data.count)
+    len.pointee = data.count
+}
+
+/// Writes the copy labelled `label`: updates it in place when it is the item whose persistent reference is `known`
+/// and trusts the same apps, otherwise replaces (or adds) it. Refuses (errSecDuplicateItem) when the service and
+/// account belong to any other item. `outcome` says which write was made (ADDED, UPDATED, REPLACED), or LOST when the
+/// old copy was deleted and the add then failed; `dropped` flags each app path that Security refused; `reference`
+/// gets the copy's persistent reference after a write (length in `referenceLen`, 0 when there is none).
 @_cdecl("dybw_kc_upsert")
 public func kcUpsert(
     _ servicePtr: UnsafePointer<UInt8>, _ serviceLen: Int, _ accountPtr: UnsafePointer<UInt8>, _ accountLen: Int,
     _ labelPtr: UnsafePointer<UInt8>, _ labelLen: Int, _ value: UnsafePointer<UInt8>, _ valueLen: Int,
     _ apps: UnsafePointer<UInt8>, _ appsLen: Int, _ dropped: UnsafeMutablePointer<UInt8>, _ droppedCap: Int,
-    _ outcome: UnsafeMutablePointer<Int32>
+    _ knownPtr: UnsafePointer<UInt8>, _ knownLen: Int, _ reference: UnsafeMutablePointer<UInt8>, _ referenceCap: Int,
+    _ referenceLen: UnsafeMutablePointer<Int>, _ outcome: UnsafeMutablePointer<Int32>
 ) -> Int32 {
     outcome.pointee = ADDED
+    referenceLen.pointee = 0
+    let known = Data(bytes: knownPtr, count: knownLen)
     guard let service = text(servicePtr, serviceLen), let account = text(accountPtr, accountLen),
         let label = text(labelPtr, labelLen), label.utf8.starts(with: LABEL_PREFIX.utf8)
     else { return errSecParam }
@@ -143,7 +161,8 @@ public func kcUpsert(
     guard let secret = CFDataCreateWithBytesNoCopy(nil, value, valueLen, kCFAllocatorNull) else { return errSecAllocate }
 
     if ours.count == 1, let copy = ours.first, let ref = copy[kSecValueRef as String],
-        copy[kSecAttrComment as String] as? String == tag
+        copy[kSecAttrComment as String] as? String == tag, !known.isEmpty,
+        copy[kSecValuePersistentRef as String] as? Data == known
     {
         outcome.pointee = UPDATED
         let changes: [String: Any] = [
@@ -152,7 +171,15 @@ public func kcUpsert(
             kSecAttrLabel as String: label,
             kSecValueData as String: secret,
         ]
-        return SecItemUpdate(byRef(ref), changes as CFDictionary)
+        let status = SecItemUpdate(byRef(ref), changes as CFDictionary)
+        guard status == errSecSuccess else { return status }
+        // Read again: a new service or account may give the item another persistent reference.
+        let (now, _) = search([kSecAttrLabel as String: label])
+        let mine = now.filter { isOurs($0, label: label) }
+        if mine.count == 1, let found = mine.first?[kSecValuePersistentRef as String] as? Data {
+            put(found, reference, referenceCap, referenceLen)
+        }
+        return status
     }
 
     var access: SecAccess?
@@ -171,9 +198,14 @@ public func kcUpsert(
         kSecAttrComment as String: tag,
         kSecAttrAccess as String: access,
         kSecValueData as String: secret,
+        kSecReturnPersistentRef as String: true,
     ]
-    let status = SecItemAdd(attributes as CFDictionary, nil)
-    if status == errSecSuccess { outcome.pointee = deleted > 0 ? REPLACED : ADDED }
+    var added: CFTypeRef?
+    let status = SecItemAdd(attributes as CFDictionary, &added)
+    if status == errSecSuccess {
+        outcome.pointee = deleted > 0 ? REPLACED : ADDED
+        put(added as? Data, reference, referenceCap, referenceLen)
+    }
     return status
 }
 
