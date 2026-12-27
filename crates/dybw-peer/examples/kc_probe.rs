@@ -3,8 +3,9 @@
 //!     cargo run -p dybw-peer --example kc_probe
 //!     cargo run -p dybw-peer --example kc_probe -- --app "/Applications/Some App.app" --pause
 //!
-//! Uses the throwaway service `dybw-kc-probe` and item id `kc-probe`: (a) add, (b) owner check, (c) update in place
-//! (same apps, new value and service), (d) replace (another app list), (e) list, (f) delete. Each step prints PASS or
+//! Uses the throwaway service `dybw-kc-probe` and item id `kc-probe`: (a) add, (b) owner check, (c) rewrite with the
+//! same apps, a new value and a new service: a replace (no item is ever updated in place), one item left, the old
+//! service free, (d) replace (another app list), (e) list, (f) delete. Each step prints PASS or
 //! FAIL; the copy is deleted at the end whatever failed. The exit code is the number of failures. `--app` adds a
 //! trusted app (an existing `.app` bundle); step (d) then drops the apps, and without `--app` it adds Calculator.
 //! `--pause` waits for Enter after (c) and after (d), to inspect the copy's access list in Keychain Access or with
@@ -67,11 +68,12 @@ fn main() {
     let absent = keychain.owner(SERVICE, "no-such-account");
     report("(b) owner of nothing", absent == Ok(Owner::Absent), format!("{absent:?}"));
 
-    let updated = keychain.upsert(&item(SERVICE_2, b"dybw-kc-probe-value-2", &apps));
+    let rewritten = keychain.upsert(&item(SERVICE_2, b"dybw-kc-probe-value-2", &apps));
     let moved = keychain.owner(SERVICE, ACCOUNT);
-    let ok = wrote(&updated, Written::Updated) && moved == Ok(Owner::Absent);
-    report("(c) update in place", ok, format!("{updated:?}, old service: {moved:?}"));
-    pause("updated in place: the same access list");
+    let one = keychain.list_ours().map(|l| l.iter().filter(|e| e.id == ID).count());
+    let ok = wrote(&rewritten, Written::Replaced) && moved == Ok(Owner::Absent) && one == Ok(1);
+    report("(c) rewrite: replaced", ok, format!("{rewritten:?}, old service: {moved:?}, copies: {one:?}"));
+    pause("replaced: the same access list");
 
     if other_apps.is_empty() && apps.is_empty() {
         println!("SKIP (d) replace: no --app and no {CALCULATOR}");

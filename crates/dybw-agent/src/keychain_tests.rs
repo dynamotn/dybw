@@ -177,10 +177,10 @@ async fn copies_follow_each_change_of_the_vault() {
     // Nothing changed: nothing is written.
     sync(&rig, &ciphers).await;
     assert!(audited(&rig, &mut seen).is_empty());
-    // A new value is written in place.
+    // A new value replaces the copy (no item is ever updated in place).
     ciphers[0]["login"]["password"] = json!(enc("new-pass"));
     sync(&rig, &ciphers).await;
-    assert_eq!(audited(&rig, &mut seen), [line("keychain-update", "c1", Verdict::Confirmed, None)]);
+    assert_eq!(audited(&rig, &mut seen), [line("keychain-replace", "c1", Verdict::Confirmed, None)]);
     assert_eq!(stored(&rig, "c1"), copy("new-pass", "svc.one", "me"));
     // Another app list replaces the copy.
     ciphers[0]["fields"].as_array_mut().unwrap().push(field("keychain:app", &format!("\n {}\n", one.display())));
@@ -393,6 +393,36 @@ async fn a_lost_copy_is_audited_and_written_again() {
     assert!(fake(&rig).stored("work/c1").is_none() && !report(dir.path(), &rig).copies.contains_key("c1"));
     sync(&rig, &ciphers).await;
     assert_eq!(audited(&rig, &mut seen), [line("keychain-add", "c1", Verdict::Confirmed, None)]);
+}
+
+/// An item another program made with a copy's label (and generic attribute and comment), with an access list that
+/// lets any app read it: the value never goes into it, before the first run or after it. Each write deletes it and
+/// adds the copy with dybw's own access list.
+#[tokio::test]
+async fn an_item_planted_with_the_label_of_a_copy_is_replaced_not_written_into() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(dir.path());
+    let mut ciphers = vec![marked("c1", "svc.one", &[])];
+    serve(&rig, &ciphers);
+    fake(&rig).plant("work/c1", "svc.one", "me");
+    assert_eq!(enable(&rig).await, Reply::Done);
+    unlock(&rig.agent, &rig.host, "work").await;
+    settle(&rig).await;
+    let mut seen = 0;
+    assert_eq!(audited(&rig, &mut seen)[1..], [line("keychain-replace", "c1", Verdict::Confirmed, None)]);
+    let only = |value: &str| {
+        let all = fake(&rig).all();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(all.iter().all(|s| !s.planted && s.value.as_slice() == value.as_bytes()), "{all:?}");
+    };
+    only("old-pass");
+    // Deleted and planted again at the same service and account, then the vault value changes: still replaced.
+    fake(&rig).delete("work/c1").unwrap();
+    fake(&rig).plant("work/c1", "svc.one", "me");
+    ciphers[0]["login"]["password"] = json!(enc("new-pass"));
+    sync(&rig, &ciphers).await;
+    assert_eq!(audited(&rig, &mut seen), [line("keychain-replace", "c1", Verdict::Confirmed, None)]);
+    only("new-pass");
 }
 
 #[tokio::test]
@@ -658,9 +688,9 @@ async fn a_report_that_cannot_be_read_or_saved_still_leaves_the_audit_and_fails_
     std::fs::create_dir(&file).unwrap();
     let mut seen = 0;
     audited(&rig, &mut seen);
-    // Read as no report: the copy is written again, in place, and that is audited though it cannot be saved.
+    // Read as no report: the copy is written again (replaced), and that is audited though it cannot be saved.
     sync(&rig, &ciphers).await;
-    assert_eq!(audited(&rig, &mut seen), [line("keychain-update", "c1", Verdict::Confirmed, None)]);
+    assert_eq!(audited(&rig, &mut seen), [line("keychain-replace", "c1", Verdict::Confirmed, None)]);
     // A disable finds the copy by its label and removes it, but says it failed: the report is not what it should be.
     assert_eq!(disable(&rig).await, Reply::Error { error: AgentError::Internal });
     let why = Some("the mirror was turned off");

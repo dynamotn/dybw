@@ -13,7 +13,7 @@
 //! - **Ownership.** The port touches only copies it labelled `dybw:…`; this profile's are `dybw:<profile>/<cipher
 //!   id>`, and it touches no other, so two profiles on one Mac never share or remove each other's copies. A
 //!   service and account another item holds is skipped and reported, and so is a copy that a foreign item came to
-//!   share.
+//!   share. The label can be planted by any program, so no item is ever updated in place: every write replaces.
 //! - **Hold, not delete.** A copy whose item cannot be read now (§4) or needs a newer dybw (§4.1) is kept.
 //! - **Change detection.** The report keeps each copy's service, account, apps and the core's keyed mark of its
 //!   value (§10: a fingerprint, never the value), so an unchanged item is not written again. A change made in the
@@ -474,7 +474,6 @@ pub(crate) fn reconcile(kc: &dyn Keychain, plan: Plan, last: &Report) -> Done {
             Ok(done) => {
                 let op = match done.written {
                     Written::Added => "keychain-add",
-                    Written::Updated => "keychain-update",
                     Written::Replaced => "keychain-replace",
                 };
                 let mut event = Event::on(op, &cipher, &copy, Verdict::Confirmed, None);

@@ -3,33 +3,36 @@
 // Every function returns the OSStatus it saw (0: errSecSuccess); Rust maps it. No Swift error crosses the ABI.
 // Strings arrive as (pointer, length) UTF-8; the value as bytes the caller owns and wipes, wrapped here in a CFData
 // that does not copy them (CFDataCreateWithBytesNoCopy with kCFAllocatorNull; Data(bytesNoCopy:) would copy a short
-// value inline). The one copy left is Security.framework's own: SecItemAdd and SecItemUpdate serialize the value to
+// value inline). The one copy left is Security.framework's own: SecItemAdd serializes the value to
 // securityd, which encrypts it into the keychain file. It is never read back (no query asks for kSecReturnData).
 //
 // Ownership: an item is ours when its generic attribute is `dybw` and its label starts with `dybw:`. That is checked
 // here, byte-wise, on the attributes each search returns, never left to the search predicate, and only items so
-// checked are updated or deleted, by reference.
+// checked are deleted, by reference.
 //
 // The access list uses SecAccessCreate and SecTrustedApplicationCreateFromPath, deprecated since macOS 10.10 (warnings
 // only) but still the only way to give an item of a file-based keychain (the login keychain) a list of trusted apps;
 // the data protection keychain has no per-app list. So every call here sets kSecUseDataProtectionKeychain to false.
-// SecItemUpdate cannot change an access list, so each copy keeps in kSecAttrComment a tag of the apps it trusts: the
-// same tag updates the copy in place, another replaces it (delete, then add).
+//
+// No item is ever updated in place: a label, generic attribute and comment can be planted by any program that writes
+// the login Keychain, with an access list that lets every app read the item, and nothing about an item (its persistent
+// reference included, which a file keychain derives from service and account) tells it from a copy. So every write
+// deletes every item with the copy's label and adds the copy again with dybw's own access list. An item planted again
+// between the two makes the add fail (errSecDuplicateItem): the copy is lost, and reported, but the value never goes
+// into an item dybw did not make.
 //
 // No kSecAttrAccessible: a file keychain does not enforce it (the keychain's own lock governs every item in it), and
 // together with kSecAttrAccess it may make SecItemAdd fail.
 
-import CryptoKit
 import Foundation
 import Security
 
 private let GENERIC = Data("dybw".utf8)
 private let LABEL_PREFIX = "dybw:"
-private let APPS_TAG = "dybw-apps:"
 
-// What `dybw_kc_upsert` did, in its `outcome`. LOST: the old copy was deleted, then the add failed.
+// What `dybw_kc_upsert` did, in its `outcome`. LOST: an old item was deleted, then the add failed. (1 was an update in
+// place, no longer made.)
 private let ADDED: Int32 = 0
-private let UPDATED: Int32 = 1
 private let REPLACED: Int32 = 2
 private let LOST: Int32 = 3
 
@@ -88,16 +91,14 @@ private func remove(_ items: [[String: Any]]) -> (OSStatus, Int) {
 
 /// This program, then every path in `apps` (`count` bytes of NUL-terminated paths) that Security accepts. A path it
 /// refuses is skipped (ADR 0026: mirrored without that app) and flagged in `dropped` (one byte per path, `droppedCap`
-/// of them). Also the tag of the apps kept: `dybw-apps:` and the SHA-256 of their NUL-terminated paths, in the
-/// caller's (sorted) order.
+/// of them).
 private func trusted(
     _ apps: UnsafePointer<UInt8>, _ count: Int, _ dropped: UnsafeMutablePointer<UInt8>, _ droppedCap: Int
-) -> ([SecTrustedApplication], String, OSStatus) {
+) -> ([SecTrustedApplication], OSStatus) {
     var list: [SecTrustedApplication] = []
-    var hash = SHA256()
     var me: SecTrustedApplication?
     let status = SecTrustedApplicationCreateFromPath(nil, &me)
-    guard status == errSecSuccess, let me else { return ([], "", status == errSecSuccess ? errSecParam : status) }
+    guard status == errSecSuccess, let me else { return ([], status == errSecSuccess ? errSecParam : status) }
     list.append(me)
     var (start, index) = (0, 0)
     for end in 0..<count where apps[end] == 0 {
@@ -105,20 +106,18 @@ private func trusted(
         let path = UnsafeRawPointer(apps + start).assumingMemoryBound(to: CChar.self)
         if SecTrustedApplicationCreateFromPath(path, &app) == errSecSuccess, let app {
             list.append(app)
-            hash.update(bufferPointer: UnsafeRawBufferPointer(start: apps + start, count: end + 1 - start))
         } else if index < droppedCap {
             dropped[index] = 1
         }
         (start, index) = (end + 1, index + 1)
     }
-    guard start == count else { return ([], "", errSecParam) }  // the last path must end with a NUL
-    let tag = APPS_TAG + hash.finalize().map { String(format: "%02x", $0) }.joined()
-    return (list, tag, errSecSuccess)
+    guard start == count else { return ([], errSecParam) }  // the last path must end with a NUL
+    return (list, errSecSuccess)
 }
 
-/// Writes the copy labelled `label`: updates it in place when it trusts the same apps, otherwise replaces (or adds)
-/// it. Refuses (errSecDuplicateItem) when the service and account belong to any other item. `outcome` says which
-/// write was made (ADDED, UPDATED, REPLACED), or LOST when the old copy was deleted and the add then failed;
+/// Writes the copy labelled `label`: deletes every item of ours with that label, then adds the copy (never an update
+/// in place, see the top). Refuses (errSecDuplicateItem) when the service and account belong to any other item.
+/// `outcome` says which write was made (ADDED, REPLACED), or LOST when an old item was deleted and the add then failed;
 /// `dropped` flags each app path that Security refused.
 @_cdecl("dybw_kc_upsert")
 public func kcUpsert(
@@ -135,25 +134,12 @@ public func kcUpsert(
     guard found == errSecSuccess else { return found }
     guard holders.allSatisfy({ isOurs($0, label: label) }) else { return errSecDuplicateItem }
 
-    let (readers, tag, made) = trusted(apps, appsLen, dropped, droppedCap)
+    let (readers, made) = trusted(apps, appsLen, dropped, droppedCap)
     guard made == errSecSuccess else { return made }
     let (old, searched) = search([kSecAttrLabel as String: label])
     guard searched == errSecSuccess else { return searched }
     let ours = old.filter { isOurs($0, label: label) }
     guard let secret = CFDataCreateWithBytesNoCopy(nil, value, valueLen, kCFAllocatorNull) else { return errSecAllocate }
-
-    if ours.count == 1, let copy = ours.first, let ref = copy[kSecValueRef as String],
-        copy[kSecAttrComment as String] as? String == tag
-    {
-        outcome.pointee = UPDATED
-        let changes: [String: Any] = [
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrLabel as String: label,
-            kSecValueData as String: secret,
-        ]
-        return SecItemUpdate(byRef(ref), changes as CFDictionary)
-    }
 
     var access: SecAccess?
     let created = SecAccessCreate(label as CFString, readers as CFArray, &access)
@@ -168,7 +154,6 @@ public func kcUpsert(
         kSecAttrAccount as String: account,
         kSecAttrLabel as String: label,
         kSecAttrGeneric as String: GENERIC,
-        kSecAttrComment as String: tag,
         kSecAttrAccess as String: access,
         kSecValueData as String: secret,
     ]

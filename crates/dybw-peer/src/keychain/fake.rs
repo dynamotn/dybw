@@ -18,6 +18,8 @@ pub struct Stored {
     pub value: Zeroizing<Vec<u8>>,
     /// The apps it trusts (sorted, without any the Keychain refused).
     pub apps: Vec<PathBuf>,
+    /// Made by another program with a copy's label ([`Fake::plant`]): its access list lets every app read it.
+    pub planted: bool,
 }
 
 impl fmt::Debug for Stored {
@@ -28,6 +30,7 @@ impl fmt::Debug for Stored {
             .field("account", &self.account)
             .field("value", &"<redacted>")
             .field("apps", &self.apps)
+            .field("planted", &self.planted)
             .finish()
     }
 }
@@ -40,9 +43,11 @@ struct State {
     refused: Vec<PathBuf>,
 }
 
-/// Like the real port, an upsert updates a copy in place when it trusts the same apps and replaces it otherwise.
+/// Like the real port, an upsert never updates an item in place: it deletes every item with the copy's label, then adds
+/// the copy.
 ///
-/// Knobs: `add_foreign` plants an item the mirror did not make, `fail_next` makes the next call fail,
+/// Knobs: `add_foreign` plants an item the mirror did not make, `plant` one with a copy's label (another program made
+/// it), `fail_next` makes the next call fail,
 /// `lose_on_replace` makes the next replace lose the copy, `refuse_app` makes the Keychain drop an app; `stored` shows
 /// what a copy holds.
 #[derive(Default)]
@@ -60,14 +65,25 @@ impl Fake {
     }
 
     pub fn add_foreign(&self, service: &str, account: &str) {
-        let foreign = Stored {
-            id: None,
+        self.push(None, service, account);
+    }
+
+    /// An item another program made with the label, generic attribute and comment of vault item `id`'s copy, and an
+    /// access list that lets every app read it: nothing the port sees tells it from a copy.
+    pub fn plant(&self, id: &str, service: &str, account: &str) {
+        self.push(Some(id.to_owned()), service, account);
+    }
+
+    fn push(&self, id: Option<String>, service: &str, account: &str) {
+        let item = Stored {
+            id,
             service: service.to_owned(),
             account: account.to_owned(),
             value: Zeroizing::new(Vec::new()),
             apps: Vec::new(),
+            planted: true,
         };
-        self.state().items.push(foreign);
+        self.state().items.push(item);
     }
 
     /// The next call, of any method, fails with `error` (once).
@@ -75,8 +91,8 @@ impl Fake {
         self.state().fail = Some(error);
     }
 
-    /// The next upsert that replaces a copy (a changed app list) deletes it, then fails to add the new one with
-    /// `status`: [`Error::LostCopy`]. Upserts that add or update in place leave this armed.
+    /// The next upsert that replaces a copy deletes it, then fails to add the new one with `status` (as when an item
+    /// is planted again in between): [`Error::LostCopy`]. An upsert that only adds leaves this armed.
     pub fn lose_on_replace(&self, status: i32) {
         self.state().lose = Some(status);
     }
@@ -114,16 +130,10 @@ impl Keychain for Fake {
             account: item.account.clone(),
             value: item.value.clone(),
             apps: kept.iter().map(|a| a.as_path().to_owned()).collect(),
+            planted: false,
         };
-        let old = state.items.iter_mut().find(|s| s.id.as_deref() == mine);
-        let written = match old {
-            None => Written::Added,
-            Some(old) if old.apps == copy.apps => {
-                *old = copy.clone();
-                return Ok(Upserted { written: Written::Updated, dropped });
-            }
-            Some(_) => Written::Replaced,
-        };
+        let old = state.items.iter().any(|s| s.id.as_deref() == mine);
+        let written = if old { Written::Replaced } else { Written::Added };
         state.items.retain(|s| s.id.as_deref() != mine);
         if let Some(status) = state.lose.take_if(|_| written == Written::Replaced) {
             return Err(Error::LostCopy(status));
@@ -174,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_is_added_updated_replaced_and_deleted() {
+    fn a_copy_is_added_replaced_and_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let (a, b) = (bundle(dir.path(), "A.app"), bundle(dir.path(), "B.app"));
         let keychain = Fake::default();
@@ -187,24 +197,20 @@ mod tests {
         assert_eq!(keychain.owner("svc", "me"), Ok(Owner::Ours("id-1".into())));
         assert_eq!(keychain.count("svc", "me"), Ok(1));
 
-        // The same apps, in any order: a new value and a new service change the copy in place; the old service is free.
+        // Every later write replaces it, the same apps (in any order) or not; the old service is free.
         keychain.add_foreign("before", "me");
         assert_eq!(
             keychain.upsert(&item("id-1", "svc2", b"two", vec![a.clone(), b, a.clone()])),
-            written(Written::Updated)
+            written(Written::Replaced)
         );
         assert_eq!(keychain.owner("svc", "me"), Ok(Owner::Absent));
         let entry = Entry { id: "id-1".into(), service: "svc2".into(), account: "me".into() };
         assert_eq!(keychain.list_ours(), Ok(vec![entry]));
-        assert_eq!(keychain.all().first().and_then(|s| s.id.clone()), Some("id-1".into()), "kept its place");
         assert_eq!(keychain.stored("id-1").unwrap().value.as_slice(), b"two");
-
-        // Another app list replaces it.
         assert_eq!(keychain.upsert(&item("id-1", "svc2", b"three", vec![a.clone()])), written(Written::Replaced));
         let stored = keychain.stored("id-1").unwrap();
         assert_eq!((stored.value.as_slice(), stored.apps), (&b"three"[..], vec![a.as_path().to_owned()]));
         assert_eq!(keychain.upsert(&item("id-1", "svc2", b"four", vec![])), written(Written::Replaced));
-        assert_eq!(keychain.upsert(&item("id-1", "svc2", b"five", vec![])), written(Written::Updated));
 
         assert_eq!(keychain.delete("id-1"), Ok(()));
         assert_eq!(keychain.delete("id-1"), Err(Error::NotFound));
@@ -218,9 +224,8 @@ mod tests {
         let a = bundle(dir.path(), "A.app");
         let keychain = Fake::default();
         keychain.lose_on_replace(-25293);
-        // Adding and updating in place delete nothing, so they leave the knob armed.
+        // An add deletes nothing, so it leaves the knob armed.
         assert_eq!(keychain.upsert(&item("id", "svc", b"one", vec![])), written(Written::Added));
-        assert_eq!(keychain.upsert(&item("id", "svc", b"two", vec![])), written(Written::Updated));
         assert_eq!(keychain.upsert(&item("id", "svc", b"three", vec![a])), Err(Error::LostCopy(-25293)));
         assert_eq!(keychain.stored("id"), None);
         assert_eq!(keychain.owner("svc", "me"), Ok(Owner::Absent));
@@ -237,9 +242,9 @@ mod tests {
         let upserted = keychain.upsert(&item("id", "svc", b"x", vec![b.clone(), a.clone()]));
         assert_eq!(upserted, Ok(Upserted { written: Written::Added, dropped: vec![b.clone()] }));
         assert_eq!(keychain.stored("id").unwrap().apps, [a.as_path().to_owned()]);
-        // The copy trusts the apps kept: the same request is an update in place.
+        // Refused again at the next write.
         let again = keychain.upsert(&item("id", "svc", b"y", vec![a, b.clone()]));
-        assert_eq!(again, Ok(Upserted { written: Written::Updated, dropped: vec![b] }));
+        assert_eq!(again, Ok(Upserted { written: Written::Replaced, dropped: vec![b] }));
     }
 
     #[test]
@@ -267,6 +272,21 @@ mod tests {
         assert_eq!(keychain.count("svc", "me"), Ok(2));
         // And the copy can no longer be written there.
         assert_eq!(keychain.upsert(&item("id-1", "svc", b"y", vec![])), Err(Error::Duplicate));
+    }
+
+    /// Another program can make an item with a copy's label, generic attribute and comment, and let every app read
+    /// it. The value never goes into it: every write deletes it and adds the copy.
+    #[test]
+    fn a_planted_item_with_the_label_of_a_copy_is_replaced_not_written_into() {
+        let keychain = Fake::default();
+        keychain.plant("id", "svc", "me");
+        assert_eq!(keychain.upsert(&item("id", "svc", b"x", vec![])), written(Written::Replaced));
+        // Next to a copy too, at another service: both go, and one copy is added.
+        keychain.plant("id", "other", "me");
+        assert_eq!(keychain.upsert(&item("id", "svc", b"y", vec![])), written(Written::Replaced));
+        let all = keychain.all();
+        assert_eq!(all.len(), 1);
+        assert!(all.iter().all(|s| !s.planted && s.value.as_slice() == b"y"), "{all:?}");
     }
 
     #[test]

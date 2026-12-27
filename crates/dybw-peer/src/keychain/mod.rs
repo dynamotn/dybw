@@ -4,9 +4,13 @@
 //! systems answer [`Error::Unavailable`]. [`Fake`] (tests and the `fake` feature) keeps them in memory.
 //!
 //! Every copy carries the label `dybw:<id>` (made here from the id the agent passes, `<profile>/<item id>`) and the
-//! generic attribute `dybw`. The port only updates, replaces or deletes items carrying both; an item with the same
-//! service and account that is not that item's copy is refused with [`Error::Duplicate`]. No call ever reads a value
-//! back.
+//! generic attribute `dybw`. The port only replaces or deletes items carrying both; an item with the same service and
+//! account that is not that item's copy is refused with [`Error::Duplicate`]. No call ever reads a value back.
+//!
+//! No item is ever updated in place. Anyone who can write the login Keychain can plant an item with a copy's label,
+//! generic attribute and comment, and an access list that lets every app read it; nothing tells it from a copy. So
+//! every write deletes every item with the label and adds the copy with its own access list ([`Written::Replaced`]).
+//! An item planted again between the two makes the add fail: [`Error::LostCopy`], never a value in a planted item.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -43,8 +47,8 @@ pub enum Error {
     /// No copy of this vault item.
     #[error("no such Keychain item")]
     NotFound,
-    /// The old copy was deleted to change its access list, then adding the new one failed with this `OSStatus`:
-    /// the vault item has no copy now (audit it).
+    /// The old copy was deleted, then adding the new one failed with this `OSStatus` (an item planted meanwhile
+    /// gives errSecDuplicateItem): the vault item has no copy now (audit it).
     #[error("the old Keychain copy was removed and the new one could not be added (OSStatus {0})")]
     LostCopy(i32),
     /// Any other `OSStatus` (-50, errSecParam, also for an id, service or account refused before any call).
@@ -115,9 +119,7 @@ impl fmt::Debug for Item {
 pub enum Written {
     /// There was no copy.
     Added,
-    /// The copy trusted the same apps: its service, account and value were changed in place.
-    Updated,
-    /// The app list changed: the old copy was deleted and a new one added.
+    /// There was a copy (or an item with its label): it was deleted and a new one added.
     Replaced,
 }
 
@@ -151,8 +153,8 @@ pub enum Owner {
 
 /// The Keychain as the mirror sees it.
 pub trait Keychain: Send + Sync {
-    /// Writes `item`'s copy, wherever its old service and account were: in place when it trusts the same apps,
-    /// otherwise replaced (an access list cannot be changed in place). [`Error::Duplicate`] when another item holds
+    /// Writes `item`'s copy, wherever its old service and account were: every item with its label is deleted, then
+    /// the copy added (never an update in place). [`Error::Duplicate`] when another item holds
     /// the service and account (nothing is touched); [`Error::LostCopy`] when the replace deleted the old copy and
     /// could not add the new one.
     fn upsert(&self, item: &Item) -> Result<Upserted, Error>;
@@ -224,7 +226,7 @@ fn label(id: &str) -> String {
     format!("{LABEL_PREFIX}{id}")
 }
 
-/// The apps in a fixed order, once each: the shim tags a copy with a hash of them, in this order.
+/// The apps in a fixed order, once each: the shim flags the ones it drops in this order.
 fn sorted(apps: &[AppPath]) -> Vec<AppPath> {
     let mut apps = apps.to_vec();
     apps.sort();
@@ -239,8 +241,7 @@ fn apps_buffer(apps: &[AppPath]) -> Vec<u8> {
     apps.iter().flat_map(|a| a.0.as_os_str().as_bytes().iter().copied().chain([0])).collect()
 }
 
-/// The shim's `outcome` codes; anything else (0) is an add.
-const UPDATED: i32 = 1;
+/// The shim's `outcome` codes; anything else (0) is an add. (1 was an update in place, no longer made.)
 const REPLACED: i32 = 2;
 const LOST: i32 = 3;
 
@@ -252,7 +253,6 @@ fn upserted(status: i32, outcome: i32, dropped: &[u8], apps: &[AppPath]) -> Resu
     }
     check(status)?;
     let written = match outcome {
-        UPDATED => Written::Updated,
         REPLACED => Written::Replaced,
         _ => Written::Added,
     };
@@ -408,7 +408,6 @@ mod tests {
         let apps = [bundle(dir.path(), "A.app"), bundle(dir.path(), "B.app")];
         let written = |written, dropped| Ok(Upserted { written, dropped });
         assert_eq!(upserted(0, ADDED, &[0, 0], &apps), written(Written::Added, vec![]));
-        assert_eq!(upserted(0, UPDATED, &[0, 0], &apps), written(Written::Updated, vec![]));
         // Each flag names the app at the same place in the sorted list.
         assert_eq!(upserted(0, REPLACED, &[0, 1], &apps), written(Written::Replaced, vec![apps[1].clone()]));
         assert_eq!(upserted(0, ADDED, &[1, 1], &apps), written(Written::Added, apps.to_vec()));
@@ -416,7 +415,6 @@ mod tests {
         assert_eq!(upserted(-25293, LOST, &[0, 0], &apps), Err(Error::LostCopy(-25293)));
         // Any other failure left the old copy (or there was none).
         assert_eq!(upserted(-25299, ADDED, &[0, 0], &apps), Err(Error::Duplicate));
-        assert_eq!(upserted(-25293, UPDATED, &[0, 0], &apps), Err(Error::Denied));
         assert_eq!(upserted(-25293, REPLACED, &[0, 0], &apps), Err(Error::Denied));
         assert_eq!(
             Error::LostCopy(-25293).to_string(),
