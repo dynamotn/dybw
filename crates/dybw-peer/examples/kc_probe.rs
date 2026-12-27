@@ -4,11 +4,7 @@
 //!     cargo run -p dybw-peer --example kc_probe -- --app "/Applications/Some App.app" --pause
 //!
 //! Uses the throwaway service `dybw-kc-probe` and item id `kc-probe`: (a) add, (b) owner check, (c) update in place
-//! (same apps, new value and service, given the persistent reference (a) returned), (c2) the same write without that
-//! reference, as for an item another program planted with the copy's label: a replace, and the new item must have
-//! another persistent reference (if not, a delete-and-replant at the same service and account would pass for the
-//! copy), (c3) in place again with the new reference, (d) replace (another app list), (e) list, (f) delete. Each step
-//! prints PASS or
+//! (same apps, new value and service), (d) replace (another app list), (e) list, (f) delete. Each step prints PASS or
 //! FAIL; the copy is deleted at the end whatever failed. The exit code is the number of failures. `--app` adds a
 //! trusted app (an existing `.app` bundle); step (d) then drops the apps, and without `--app` it adds Calculator.
 //! `--pause` waits for Enter after (c) and after (d), to inspect the copy's access list in Keychain Access or with
@@ -52,48 +48,35 @@ fn main() {
         println!("{} {step}: {note}", if ok { "PASS" } else { "FAIL" });
         failures += usize::from(!ok);
     };
-    let item = |service: &str, value: &[u8], apps: &[AppPath], known: &[u8]| Item {
+    let item = |service: &str, value: &[u8], apps: &[AppPath]| Item {
         id: ID.to_owned(),
         service: service.to_owned(),
         account: ACCOUNT.to_owned(),
         value: Zeroizing::new(value.to_vec()),
         apps: apps.to_vec(),
-        persistent_ref: known.to_vec(),
-    };
-    let reference = |result: &Result<dybw_peer::keychain::Upserted, _>| {
-        result.as_ref().map(|u: &dybw_peer::keychain::Upserted| u.persistent_ref.clone()).unwrap_or_default()
     };
     let wrote = |result: &Result<dybw_peer::keychain::Upserted, _>, how: Written| {
         result.as_ref().is_ok_and(|u| u.written == how && u.dropped.is_empty())
     };
 
-    let added = keychain.upsert(&item(SERVICE, b"dybw-kc-probe-value-1", &apps, &[]));
-    let ok = wrote(&added, Written::Added) && !reference(&added).is_empty();
-    report("(a) add, with a persistent reference", ok, format!("{added:?}, apps {apps:?}"));
+    let added = keychain.upsert(&item(SERVICE, b"dybw-kc-probe-value-1", &apps));
+    report("(a) add", wrote(&added, Written::Added), format!("{added:?}, apps {apps:?}"));
 
     let owner = keychain.owner(SERVICE, ACCOUNT);
     report("(b) owner", owner == Ok(Owner::Ours(ID.to_owned())), format!("{owner:?}"));
     let absent = keychain.owner(SERVICE, "no-such-account");
     report("(b) owner of nothing", absent == Ok(Owner::Absent), format!("{absent:?}"));
 
-    let updated = keychain.upsert(&item(SERVICE_2, b"dybw-kc-probe-value-2", &apps, &reference(&added)));
+    let updated = keychain.upsert(&item(SERVICE_2, b"dybw-kc-probe-value-2", &apps));
     let moved = keychain.owner(SERVICE, ACCOUNT);
-    let ok = wrote(&updated, Written::Updated) && moved == Ok(Owner::Absent) && !reference(&updated).is_empty();
-    let same = reference(&updated) == reference(&added);
-    report("(c) update in place", ok, format!("{updated:?}, old service: {moved:?}, same reference: {same}"));
+    let ok = wrote(&updated, Written::Updated) && moved == Ok(Owner::Absent);
+    report("(c) update in place", ok, format!("{updated:?}, old service: {moved:?}"));
     pause("updated in place: the same access list");
-
-    let unknown = keychain.upsert(&item(SERVICE_2, b"dybw-kc-probe-value-2b", &apps, &[]));
-    let fresh = !reference(&unknown).is_empty() && reference(&unknown) != reference(&updated);
-    let ok = wrote(&unknown, Written::Replaced) && fresh;
-    report("(c2) no known reference: replaced, with another reference", ok, format!("{unknown:?}"));
-    let again = keychain.upsert(&item(SERVICE_2, b"dybw-kc-probe-value-2c", &apps, &reference(&unknown)));
-    report("(c3) the new reference: in place", wrote(&again, Written::Updated), format!("{again:?}"));
 
     if other_apps.is_empty() && apps.is_empty() {
         println!("SKIP (d) replace: no --app and no {CALCULATOR}");
     } else {
-        let replaced = keychain.upsert(&item(SERVICE_2, b"dybw-kc-probe-value-3", &other_apps, &reference(&again)));
+        let replaced = keychain.upsert(&item(SERVICE_2, b"dybw-kc-probe-value-3", &other_apps));
         let owner = keychain.owner(SERVICE_2, ACCOUNT);
         let ok = wrote(&replaced, Written::Replaced) && owner == Ok(Owner::Ours(ID.to_owned()));
         report("(d) replace (access list)", ok, format!("{replaced:?}, apps {other_apps:?}, then {owner:?}"));

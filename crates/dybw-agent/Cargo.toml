@@ -30,7 +30,6 @@ dybw-peer.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tracing-subscriber.workspace = true
-base64.workspace = true
 
 [features]
 # Tests only: builds `dybw-agent-test-home`, which takes the password database's home from DYBW_TEST_PASSWD_HOME so
