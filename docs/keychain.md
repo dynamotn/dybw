@@ -135,31 +135,27 @@ Rules for the fields:
 - **App paths.** Each path must be absolute, and must resolve to an existing `*.app` directory that holds
   `Contents/Info.plist`. Symlinks are resolved first. A path that fails is left out, and the copy is made without it.
   Without any app, every reader gets the Keychain's prompt. `dybw-agent` itself is always on the access list, so it
-  can update the copy.
+  can replace the copy.
 - **One account per service.** The service is the item's id in the `keychain` namespace. When two marked items have the
   same `keychain:id`, only one is copied, and the other is skipped as `duplicate of <item id>`. A personal item wins
   over an organization item, then the older item wins.
 - **A Keychain item dybw did not make is never touched.** Each copy is labelled `dybw:<profile>/<item id>` and
   carries the generic attribute `dybw`. If another Keychain item already has the same service and account, the
   vault item is skipped and the other item is left alone. Two profiles never touch each other's copies.
-- **Only the item dybw wrote is updated in place.** Any program that can write your login keychain can make an item
-  with a copy's label, generic attribute and comment, and let every app read it. So dybw keeps the Keychain's
-  persistent reference of each copy it writes, in the report, and updates a copy in place only when the item it finds
-  has that reference. Any other item with the copy's label is deleted, and the copy is added again with dybw's own
-  access list (`keychain-replace`).
+- **No copy is ever updated in place.** Any program that can write your login keychain can make an item with a
+  copy's label, generic attribute and comment, and let every app read it; nothing about that item tells it apart
+  from a copy. So every write deletes every item with the copy's label, then adds the copy with dybw's own access list
+  (`keychain-replace`). If an item is planted again between the two, the add fails: the item has no copy until the
+  next run (`keychain-lost`), but the value never goes into an item dybw did not make.
 - **Encoding.** `keychain:encoding=base64` works only together with a `keychain:password` field. On the login's own
   password, the item is skipped (`encoding-on-user-source`).
 
 ### Which changes rewrite a copy
 
 The mirror remembers each copy's service, account, apps and a keyed fingerprint of its value, never the value itself.
-It writes a copy again only when one of those changes in the vault:
-
-- a new value, service or account updates the copy in place, when it is the item dybw last wrote (see above);
-  otherwise the copy is replaced. A copy made before dybw kept persistent references is replaced the first time it
-  is written again;
-- a new set of apps replaces the copy: it is deleted, then added again, because macOS cannot edit an access list.
-  If that add fails, the item has no copy until the next run adds it (audited as `keychain-lost`).
+It writes a copy again only when one of those changes in the vault. A new value, service, account or set of apps
+replaces the copy: it is deleted, then added again (see above). If that add fails, the item has no copy until the
+next run adds it (audited as `keychain-lost`).
 
 So a value you edit by hand in Keychain Access stays until the vault item changes. A copy you delete by hand, or whose
 service or account you edit, is written again at the next run.
@@ -213,10 +209,9 @@ are not logged.
 | Op | Verdict | When |
 |----|---------|------|
 | `keychain-add` | Confirmed | A new copy |
-| `keychain-update` | Confirmed | A copy changed in place |
-| `keychain-replace` | Confirmed | A copy deleted and added again for a new app set |
+| `keychain-replace` | Confirmed | A copy deleted and added again: any change of its value, service, account or apps |
 | `keychain-remove` | Confirmed, Failed | A copy deleted, with why (`unmarked`, `trashed`, `deleted`, a skip reason, `the mirror was turned off`, `a new login`, `the profile was purged`); Failed when the Keychain refused |
-| `keychain-lost` | Failed | The old copy was deleted to change its apps, and the new one could not be added |
+| `keychain-lost` | Failed | The old copy was deleted, and the new one could not be added |
 | `keychain-skip` | Denied | A marked item not copied; logged once, when the skip is new. Without an item id: the Keychain could not be listed. A mirror run logs that once (every run while the report cannot be read either), but a removal (`disable`, a new login, a purge) logs it on every call |
 | `keychain-enable` | Confirmed, Denied, Failed | `dybw keychain enable` |
 | `keychain-disable` | Confirmed, Denied, Failed | `dybw keychain disable` |
@@ -250,7 +245,7 @@ must never be synced:
 | File | Content |
 |------|---------|
 | `keychain` | The switch: on while it exists as a 0600 regular file you own |
-| `keychain-report.json` | What the last run did: each copy's service, account, apps, apps left out, value fingerprint and the Keychain's persistent reference of it, and the skipped items with why. Never a value |
+| `keychain-report.json` | What the last run did: each copy's service, account, apps, apps left out and value fingerprint, and the skipped items with why. Never a value |
 
 ## Troubleshooting
 
@@ -266,7 +261,7 @@ must never be synced:
 - **`skipped - (item -): the Keychain cannot be read: …`.** The login keychain was locked and could not ask to be
   unlocked, or Keychain access was refused. The next run tries again.
 - **A Keychain prompt about `dybw-agent` after an upgrade.** The access list names the agent binary that made the
-  copy. A rebuilt or newly installed agent may not count as the same program, so an update can prompt or be refused.
+  copy. A rebuilt or newly installed agent may not count as the same program, so a rewrite can prompt or be refused.
   This is not yet confirmed on a real Keychain. Allow it in the prompt, or run `dybw keychain disable` and then
   `enable` to write fresh copies.
 - **`doctor` says `off, but N copies were not removed`.** The Keychain refused to delete some copies at the last
@@ -291,15 +286,12 @@ mirror, and check each step both in Keychain Access and with `dybw keychain list
    With `--pause`, inspect `dybw-kc-probe-2` in Keychain Access. `security find-generic-password -s dybw-kc-probe-2`,
    without `-w`, should show it without printing the value.
 
-   Steps (c2) and (c3) check the persistent-reference rule. (c2) writes without the reference of the last write, as
-   for a planted item: the copy must be replaced, and the new item must get another persistent reference. If (c2)
-   fails because the reference stayed the same, an item deleted and planted again at the same service and account
-   would pass for the copy, and the rule does not protect it.
+   Step (c) checks that a rewrite with the same apps replaces the copy (no update in place) and leaves one item.
 2. Enable the mirror on one profile: `dybw keychain enable`.
 3. Mark a test login with `keychain:id` and `keychain:app`, then `dybw sync`. The copy appears, with the app on its
    access list.
 4. Read it from that app: no prompt.
 5. Read it with `security find-generic-password -s <service> -w`: macOS prompts.
-6. Change the value in the vault and sync: the copy holds the new value (`keychain-update` in `dybw audit`).
+6. Change the value in the vault and sync: the copy holds the new value (`keychain-replace` in `dybw audit`).
 7. Remove `keychain:id` from the item and sync: the copy is gone (`keychain-remove`, `unmarked`).
 8. Mark it again, sync, then `dybw keychain disable`: the copy is gone, and `list` says the mirror is off.
