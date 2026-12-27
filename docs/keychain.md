@@ -143,7 +143,7 @@ Rules for the fields:
   carries the generic attribute `dybw`. If another Keychain item already has the same service and account, the
   vault item is skipped and the other item is left alone. Two profiles never touch each other's copies.
 - **No copy is ever updated in place.** Any program that can write your login keychain can make an item with a
-  copy's label, generic attribute and comment, and let every app read it; nothing about that item tells it apart
+  copy's label and generic attribute, and let every app read it; nothing about that item tells it apart
   from a copy. So every write deletes every item with the copy's label, then adds the copy with dybw's own access list
   (`keychain-replace`). If an item is planted again between the two, the add fails: the item has no copy until the
   next run (`keychain-lost`), but the value never goes into an item dybw did not make.
