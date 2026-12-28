@@ -119,7 +119,8 @@ pub enum Cmd {
     Sync,
     /// Drop the keys now, and cancel whatever is in flight.
     Lock,
-    /// Lock when the profile has been idle for its lock timeout. Does not count as use.
+    /// Lock when the profile has been idle for its lock timeout, which the worker checks before every command. Does
+    /// not count as use.
     IdleCheck,
     /// The names (and optionally users, folders, types) of every item.
     List {
@@ -224,6 +225,9 @@ pub enum Cmd {
     /// Test only: how many summaries this worker has decrypted.
     #[cfg(test)]
     Summaries,
+    /// Test only: hold the worker's thread until the channel gives or closes.
+    #[cfg(test)]
+    Block(std::sync::mpsc::Receiver<()>),
     /// Test only: panic inside a command task.
     #[cfg(test)]
     Panic,
@@ -385,6 +389,8 @@ fn run<H: Host>(host: H, ctx: Ctx, mut rx: mpsc::UnboundedReceiver<Msg>) {
                     }
                 }
                 _ = tick.tick() => {
+                    // No message: an idle profile is locked, not synced (and mirrored) once more.
+                    idle_check(&shared, &ctx, Instant::now());
                     if periodic_due(&shared, period) {
                         spawn(&shared, &host, &ctx, Long::Sync, None);
                     }
@@ -402,6 +408,9 @@ fn periodic_due(shared: &Shared, period: Duration) -> bool {
 
 /// Handle one message; true when the worker must end.
 fn on_msg<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, Msg { cmd, now, reply }: Msg) -> bool {
+    // First, whatever the command: past the idle timeout nothing is answered from the open vault, and this very
+    // message is no use of it.
+    idle_check(shared, ctx, now);
     {
         let mut st = shared.state.borrow_mut();
         st.seen = Some(now);
@@ -420,10 +429,8 @@ fn on_msg<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, Msg { cmd, 
             return quick(reply, Reply::Done);
         }
         Cmd::UnlockRemove { protector, caller } => return quick(reply, pin::remove(shared, ctx, &caller, &protector)),
-        Cmd::IdleCheck => {
-            idle_check(shared, ctx, now);
-            return quick(reply, Reply::Done);
-        }
+        // Checked above, as for every command.
+        Cmd::IdleCheck => return quick(reply, Reply::Done),
         Cmd::Lock => {
             lock(shared);
             return quick(reply, Reply::Done);
@@ -487,6 +494,11 @@ fn on_msg<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, Msg { cmd, 
         }
         Cmd::LoginToken { token, old } => Long::LoginToken(token, old),
         Cmd::Sync => Long::Sync,
+        #[cfg(test)]
+        Cmd::Block(until) => {
+            let _ = until.recv();
+            return quick(reply, Reply::Done);
+        }
         #[cfg(test)]
         Cmd::Panic => Long::Panic,
         #[cfg(test)]

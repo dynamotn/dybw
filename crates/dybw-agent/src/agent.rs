@@ -10,7 +10,7 @@ use dybw_native::fsutil::User;
 use dybw_proto::{
     AgentError, Field, KeychainCopy, KeychainSkip, Op, Part, PolicyAction, Reply, Sealed, Select, Target,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 
 use crate::caller::{Caller, Resolved, Resolver};
@@ -147,7 +147,7 @@ pub struct Agent {
     #[cfg(test)]
     pub(crate) lock_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     workers: Mutex<HashMap<String, Arc<Worker>>>,
-    /// Held for a whole guard run, so a request that arrives while a suspend is being handled waits for the locks.
+    /// Held while a suspend is being handled, so a request that arrives meanwhile waits for every lock.
     last_tick: tokio::sync::Mutex<(SystemTime, Instant)>,
     pub(crate) stop: Notify,
     /// Set by `shutdown`: no worker starts after it.
@@ -232,7 +232,8 @@ impl Agent {
     /// connect time: here before anything is asked, and in the worker once the user has answered, before anything is
     /// opened or written (a pid reused while the user was being asked must not receive what was granted).
     pub async fn dispatch_for(&self, op: Op, who: &Resolved) -> Reply {
-        // Do not wait for the tick: a request right after a wake or past the idle timeout finds the profile locked.
+        // Do not wait for the tick: a request right after a wake finds every profile locked. (Past the idle timeout, the
+        // worker locks before it looks at the command.)
         self.guard().await;
         tracing::info!(op = kind(&op), "request");
         let sensitive = match &op {
@@ -426,7 +427,7 @@ impl Agent {
             // gets the services and ids only.
             Op::KeychainList { profile } => {
                 let unknown = matches!(who.caller, Caller::Unknown { .. });
-                let (out, listing) = tokio::sync::oneshot::channel();
+                let (out, listing) = oneshot::channel();
                 match (
                     self.on_profile(profile.as_deref(), Cmd::KeychainList { names_only: ai || unknown, out }).await,
                     listing.await,
@@ -598,19 +599,27 @@ impl Agent {
         first
     }
 
+    /// Queue `cmd` on every live worker at once: a busy one delays no other.
+    fn post_each(&self, cmd: impl Fn() -> Cmd) -> Vec<oneshot::Receiver<Reply>> {
+        self.live().iter().map(|w| w.post(cmd(), self.clock.mono())).collect()
+    }
+
+    /// [`Agent::post_each`], and wait for them all.
     pub(crate) async fn each(&self, cmd: impl Fn() -> Cmd) {
-        for w in self.live() {
-            w.call(cmd(), self.clock.mono()).await;
+        for done in self.post_each(cmd) {
+            let _ = done.await;
         }
     }
 
-    /// The 30 s tick; see [`Agent::guard`].
+    /// The 30 s tick: [`Agent::guard`], then lock the profiles idle past their timeout. Not waited for: a worker busy
+    /// now must not hold up the next tick of the others.
     pub async fn tick(&self) {
         self.guard().await;
+        drop(self.post_each(|| Cmd::IdleCheck));
     }
 
-    /// Lock everything after a suspend (wall time ran ahead of monotonic time since the last check), else lock
-    /// the profiles that have been idle past their timeout. Runs on every tick and before every request.
+    /// Lock everything after a suspend (wall time ran ahead of monotonic time since the last check). Runs on every tick
+    /// and before every request. The idle timeout is the worker's own check, before each command.
     pub(crate) async fn guard(&self) {
         let mut last = self.last_tick.lock().await;
         let (wall, mono) = (self.clock.wall(), self.clock.mono());
@@ -625,8 +634,6 @@ impl Agent {
                 release.notified().await;
             }
             self.each(|| Cmd::Lock).await;
-        } else {
-            self.each(|| Cmd::IdleCheck).await;
         }
     }
 
@@ -823,6 +830,7 @@ mod tests {
     use crate::host::fake::FakeHost;
     use dybw_proto::ProfileStatus;
     use tokio::sync::Notify;
+    use zeroize::Zeroizing;
 
     const MIN: Duration = Duration::from_secs(60);
 
@@ -1026,6 +1034,141 @@ mod tests {
         clock.advance(6 * MIN, 6 * MIN);
         // No tick ran: the request itself triggers the check, before the worker command.
         assert!(!unlocked(&agent, "work").await);
+    }
+
+    /// Whether the worker holds an open vault, asked at the time `then`, before any timeout: the question itself locks
+    /// nothing.
+    async fn open(agent: &Agent, profile: &str, then: Instant) -> bool {
+        let status = agent.running(profile).unwrap().call(Cmd::Status, then).await;
+        format!("{status:?}").contains("unlocked: true")
+    }
+
+    #[tokio::test]
+    async fn an_expired_profile_locks_before_any_command_is_looked_at() {
+        use crate::worker::Token;
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, clock, host) = agent_world(dir.path());
+        let (caller, still) = (invoker, || Recheck::new(|| true));
+        let find = || Lookup { needle: "x".into(), user: None, folder: None, ignorecase: false };
+        let key = || crate::ssh::Key { id: "k".into(), name: "n".into(), fingerprint: "f".into(), blob: vec![] };
+        let sign = || crate::ssh_agent::SignContext {
+            profile: "work".into(),
+            data: crate::ssh_agent::Data::Other,
+            bound: None,
+            bind_refused: false,
+            client: crate::caller::Programs::default(),
+        };
+        let cmds = [
+            Cmd::Status,
+            Cmd::IdleCheck,
+            Cmd::Protectors { names_only: true },
+            Cmd::List { fields: vec![], folder: None },
+            Cmd::Search { term: "x".into(), folder: None, fields: vec![] },
+            Cmd::Get { find: find(), select: Select::Password, rbw: None, caller: caller(), still: still() },
+            Cmd::History { find: find(), caller: caller(), still: still() },
+            Cmd::Code { find: find(), next: false, now: Now(clock.clone()), caller: caller(), still: still() },
+            Cmd::Write { write: Write::Remove { find: find() }, caller: caller(), still: still() },
+            Cmd::Sync,
+            Cmd::Unlock { caller: caller() },
+            Cmd::SshUnlock { caller: caller(), why: "w".into() },
+            Cmd::SshConfirm { caller: caller(), key: key(), ctx: sign() },
+            Cmd::SshKeys(oneshot::channel().0),
+            Cmd::SshSign { id: "k".into(), blob: vec![], data: vec![], flags: 0, out: oneshot::channel().0 },
+            Cmd::LoginToken { token: Token(Zeroizing::new(vec![])), old: None },
+            Cmd::KeychainEnable { caller: caller() },
+            Cmd::KeychainList { names_only: false, out: oneshot::channel().0 },
+        ];
+        for cmd in cmds {
+            let name = format!("{cmd:?}");
+            install(&agent, &host, "work").await;
+            let opened = clock.mono();
+            clock.advance(6 * MIN, 6 * MIN);
+            let needs_vault = matches!(
+                cmd,
+                Cmd::List { .. }
+                    | Cmd::Search { .. }
+                    | Cmd::Get { .. }
+                    | Cmd::History { .. }
+                    | Cmd::Code { .. }
+                    | Cmd::Write { .. }
+                    | Cmd::Sync
+                    | Cmd::SshConfirm { .. }
+            );
+            let reply = agent.running("work").unwrap().call(cmd, clock.mono()).await;
+            assert!(!open(&agent, "work", opened).await, "{name}");
+            assert_eq!(needs_vault, reply == Reply::Error { error: AgentError::Locked }, "{name}: {reply:?}");
+        }
+        assert!(host.world().confirmed.is_empty(), "nothing was asked about an item");
+    }
+
+    #[tokio::test]
+    async fn an_expired_profile_is_locked_not_synced_when_its_periodic_sync_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, _, host) = agent_world(dir.path());
+        seed_credentials(&agent, "fast");
+        let mut profile = agent.config.profile(Some("fast")).unwrap(); // synced every second
+        profile.lock_timeout = Duration::from_millis(1);
+        let paths = ProfilePaths::with(&agent.home, &profile);
+        let ctx = Ctx { profile, paths, user: agent.user.clone(), audit: agent.audit.clone() };
+        let worker = Worker::spawn(host.clone(), ctx);
+        host.answer(crate::host::fake::Answer::Text(crate::host::fake::PASSWORD));
+        let then = Instant::now();
+        assert_eq!(worker.call(Cmd::Unlock { caller: invoker() }, then).await, Reply::Done);
+        let syncs = || host.world().count("excludeDomains=true");
+        let synced = syncs();
+        assert!(synced > 0);
+        // Asked at the time of the unlock, a status locks nothing itself.
+        let open = async || {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            format!("{:?}", worker.call(Cmd::Status, then).await).contains("unlocked: true")
+        };
+        let locked = async { while open().await {} };
+        tokio::time::timeout(Duration::from_secs(20), locked).await.unwrap();
+        assert_eq!(syncs(), synced);
+        worker.stop(then).await;
+    }
+
+    #[tokio::test]
+    async fn the_tick_locks_an_idle_profile_nobody_asks_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, clock, host) = agent_world(dir.path());
+        install(&agent, &host, "work").await;
+        let opened = clock.mono();
+        clock.advance(6 * MIN, 6 * MIN);
+        assert!(open(&agent, "work", opened).await, "no message came since");
+        agent.tick().await;
+        assert!(!open(&agent, "work", opened).await);
+    }
+
+    #[tokio::test]
+    async fn a_busy_worker_delays_no_other_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, clock, host) = agent_world(dir.path());
+        install(&agent, &host, "work").await;
+        install(&agent, &host, "home").await;
+        let opened = clock.mono();
+        let (free, busy) = std::sync::mpsc::channel();
+        let _busy = agent.running("home").unwrap().post(Cmd::Block(busy), opened);
+        let soon = Duration::from_secs(5);
+        assert!(tokio::time::timeout(soon, unlocked(&agent, "work")).await.unwrap());
+        // Nor does a tick, or the one after it, wait for the busy worker.
+        clock.advance(6 * MIN, 6 * MIN);
+        tokio::time::timeout(soon, async { (agent.tick().await, agent.tick().await) }).await.unwrap();
+        assert!(!tokio::time::timeout(soon, open(&agent, "work", opened)).await.unwrap(), "locked by the tick");
+        // After a wake a request is served only once every worker has locked; the free one has at once.
+        install(&agent, &host, "work").await;
+        let opened = clock.mono();
+        clock.advance(60 * MIN, Duration::from_secs(30));
+        let asked = tokio::spawn({
+            let agent = agent.clone();
+            async move { unlocked(&agent, "work").await }
+        });
+        // The lock does not queue behind the busy worker.
+        tokio::time::timeout(soon, async { while open(&agent, "work", opened).await {} }).await.unwrap();
+        assert!(!asked.is_finished(), "the request waits for the busy worker's lock");
+        free.send(()).unwrap();
+        assert!(!asked.await.unwrap());
+        assert!(!unlocked(&agent, "home").await);
     }
 
     #[tokio::test]

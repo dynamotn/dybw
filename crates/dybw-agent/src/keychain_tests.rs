@@ -625,6 +625,24 @@ async fn a_login_or_a_purge_whose_removal_fails_says_so() {
 }
 
 #[tokio::test]
+async fn turning_the_mirror_on_for_an_expired_profile_copies_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(dir.path());
+    serve(&rig, &[marked("k1", "svc", &[])]);
+    unlock(&rig.agent, &rig.host, "work").await;
+    // Past the 5 minutes of `work`, and no tick ran.
+    let late = std::time::Duration::from_secs(360);
+    rig.clock.advance(late, late);
+    assert_eq!(enable(&rig).await, Reply::Done);
+    settle(&rig).await;
+    assert_eq!(stored(&rig, "k1"), None);
+    // The next unlock mirrors it.
+    unlock(&rig.agent, &rig.host, "work").await;
+    settle(&rig).await;
+    assert_eq!(stored(&rig, "k1"), copy("old-pass", "svc", "me"));
+}
+
+#[tokio::test]
 async fn a_lock_does_not_cancel_a_disable() {
     let ciphers = [marked("c1", "svc.one", &[])];
     let (dir, rig) = mirrored(&ciphers).await;
