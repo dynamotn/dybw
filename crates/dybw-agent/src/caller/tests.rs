@@ -568,26 +568,97 @@ fn fat(slices: &[Vec<u8>], wide: bool) -> Vec<u8> {
     b
 }
 
+fn uuids(bytes: &[u8]) -> Vec<[u8; 16]> {
+    macho_uuids(&mut Hashing::new(bytes)).unwrap()
+}
+
 #[test]
 fn mach_o_uuids_are_found_in_thin_and_universal_files() {
     let (a, b) = ([1; 16], [2; 16]);
-    assert_eq!(macho_uuids(&macho(a)), [a]);
-    assert_eq!(macho_uuids(&fat(&[macho(a), macho(b)], false)), [a, b]);
-    assert_eq!(macho_uuids(&fat(&[macho(a), macho(b)], true)), [a, b]);
+    assert_eq!(uuids(&macho(a)), [a]);
+    assert_eq!(uuids(&fat(&[macho(a), macho(b)], false)), [a, b]);
+    assert_eq!(uuids(&fat(&[macho(a), macho(b)], true)), [a, b]);
     let mut thirty_two = macho(a);
     thirty_two[0] = 0xce;
     thirty_two.drain(28..32);
-    assert_eq!(macho_uuids(&thirty_two), [a]);
+    assert_eq!(uuids(&thirty_two), [a]);
     // Not Mach-O, cut short, a load command of a bad size, or no LC_UUID at all: none.
-    assert!(macho_uuids(b"#!/bin/sh\n").is_empty());
-    assert!(macho_uuids(&macho(a)[..40]).is_empty());
+    assert!(uuids(b"#!/bin/sh\n").is_empty());
+    assert!(uuids(&macho(a)[..40]).is_empty());
     let mut bad = macho(a);
     bad[36] = 0;
-    assert!(macho_uuids(&bad).is_empty());
+    assert!(uuids(&bad).is_empty());
     let mut none = macho(a);
     none[16] = 1;
-    assert!(macho_uuids(&none).is_empty());
-    assert!(macho_uuids(&fat(&[b"junk".to_vec()], false)).is_empty());
+    assert!(uuids(&none).is_empty());
+    assert!(uuids(&fat(&[b"junk".to_vec()], false)).is_empty());
+    assert!(uuids(b"").is_empty());
+    assert!(uuids(&fat(&[macho(a)], false)[..28]).is_empty(), "the slice is past the end");
+    // Listed in another order than they lie in the file.
+    let mut swapped = fat(&[macho(a), macho(b)], false);
+    let (first, second) = (swapped[8..28].to_vec(), swapped[28..48].to_vec());
+    swapped.splice(8..48, [second, first].concat());
+    assert_eq!(uuids(&swapped), [a, b]);
+    // Slices that overlap are refused, never taken for a file without UUIDs.
+    let mut overlap = fat(&[macho(a), macho(b)], false);
+    overlap.copy_within(16..20, 36);
+    assert!(macho_uuids(&mut Hashing::new(&overlap[..])).is_err());
+}
+
+/// Gives `parts` one read each, an empty one as an end of the file, and notes the largest buffer it was given.
+struct Parts<'a>(Vec<&'a [u8]>, &'a std::cell::Cell<usize>);
+
+impl Read for Parts<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.1.set(self.1.get().max(buf.len()));
+        let mut part = if self.0.is_empty() { &[][..] } else { self.0.remove(0) };
+        let n = part.read(buf)?;
+        if !part.is_empty() {
+            self.0.insert(0, part);
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn hashing_takes_the_same_memory_for_any_size() {
+    let big = vec![7; 3 << 20];
+    let largest = std::cell::Cell::new(0);
+    let (hash, _) = digest(Parts(vec![&big], &largest), big.len() as u64, MAX_HASH_BYTES, true).unwrap();
+    assert_eq!(hash, Sha256::digest(&big).iter().map(|b| format!("{b:02x}")).collect::<String>());
+    assert!(largest.get() <= 64 << 10, "a small buffer: {}", largest.get());
+}
+
+#[test]
+fn the_uuid_and_the_hash_are_of_the_same_bytes() {
+    let (whole, seen) = (macho([1; 16]), std::cell::Cell::new(0));
+    // The parts of a file that is cut short when its header is read, and whole again right after: the UUID was not
+    // seen, so the hash must not be the whole program's.
+    let (head, tail) = whole.split_at(40);
+    let (hash, found) = digest(Parts(vec![head, b"", tail], &seen), 0, MAX_HASH_BYTES, true).unwrap();
+    assert!(found.is_empty());
+    assert_eq!(hash, Sha256::digest(head).iter().map(|b| format!("{b:02x}")).collect::<String>());
+}
+
+#[test]
+fn a_file_over_the_limit_is_refused_before_it_is_read_and_one_that_grows_past_it_while_it_is() {
+    let t = Tree::new();
+    let f = t.file("big", "");
+    let later = Some(SystemTime::now() + Duration::from_secs(3600));
+    let sized = |len| {
+        std::fs::OpenOptions::new().write(true).open(&f).unwrap().set_len(len).unwrap();
+        std::fs::File::open(&f).unwrap()
+    };
+    let file = sized(MAX_HASH_BYTES + 1);
+    // A clone shares the position in the file.
+    let mut same = file.try_clone().unwrap();
+    assert!(hash_file(file, later, None, &|| {}).unwrap_err().contains("cannot be read"));
+    assert_eq!(std::io::Seek::stream_position(&mut same).unwrap(), 0, "not one byte was read");
+    // Larger than the 16 MiB of older builds.
+    assert!(hash_file(sized((16 << 20) + 1), later, None, &|| {}).is_ok());
+    // It says 1 byte and gives more than the limit.
+    assert!(digest(std::io::repeat(0), 1, 10, false).is_err());
+    assert!(digest(std::io::repeat(0).take(10), 1, 10, false).is_ok());
 }
 
 #[test]
@@ -603,11 +674,10 @@ fn an_executable_that_is_not_the_running_image_is_refused() {
     // A file with no UUID keeps the path hash.
     std::fs::write(&f, "#!/bin/sh\n").unwrap();
     assert!(hash_file(open(), later, Some([2; 16]), &|| {}).is_ok());
-    // The live check: this test binary on disk carries the UUID the kernel reports for it (macOS; it is too large
-    // to hash, so it is parsed directly).
+    // The live check: this test binary on disk carries the UUID the kernel reports for it (macOS).
     let me = dybw_peer::Process::of(std::process::id()).unwrap();
     if let Some(uuid) = me.exe_uuid {
-        assert!(macho_uuids(&std::fs::read(&me.exe).unwrap()).contains(&uuid));
+        assert!(uuids(&std::fs::read(&me.exe).unwrap()).contains(&uuid));
     }
 }
 

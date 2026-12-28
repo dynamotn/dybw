@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 /// Largest script or executable hashed; a bigger one is `Unknown`.
-const MAX_HASH_BYTES: u64 = 16 << 20;
+const MAX_HASH_BYTES: u64 = 64 << 20;
 /// The CLI (and the `rbw` stand-in): a `dybw` run by one of these is looked through.
 const CLI_NAMES: [&str; 2] = ["dybw", "rbw"];
 /// Processes that adopt orphans: an invoker named so is a detached caller, not a program that ran dybw.
@@ -601,71 +601,137 @@ fn hash_file(
     if changed(&md).is_none_or(|t| t > started + TICK) {
         return Err("the invoker's file changed after it started".into());
     }
-    let bytes = read_capped(&file, MAX_HASH_BYTES).map_err(unreadable)?;
+    let (hash, found) = digest(&file, md.len(), MAX_HASH_BYTES, uuid.is_some()).map_err(unreadable)?;
     between();
     if !same_stat(&md, &file.metadata().map_err(unreadable)?) {
         return Err("the invoker's file changed while it was read".into());
     }
-    if let Some(uuid) = uuid {
-        let found = macho_uuids(&bytes);
-        if !found.is_empty() && !found.contains(&uuid) {
-            return Err("the invoker's file is not the program it runs".into());
-        }
+    if uuid.is_some_and(|uuid| !found.is_empty() && !found.contains(&uuid)) {
+        return Err("the invoker's file is not the program it runs".into());
     }
-    Ok(hex(&bytes))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Ok(hash)
 }
 
 /// SHA-256 (hex) of a file the user names (`dybw policy allow`): the start-time rule is for a running process.
 pub fn hash_of(path: &Path) -> Result<String, String> {
-    let file = std::fs::File::open(path).map_err(|_| "the file cannot be read".to_owned())?;
-    Ok(hex(&read_capped(&file, MAX_HASH_BYTES).map_err(|_| "the file cannot be read".to_owned())?))
+    let read = || {
+        let file = std::fs::File::open(path)?;
+        digest(&file, file.metadata()?.len(), MAX_HASH_BYTES, false)
+    };
+    read().map(|(hash, _)| hash).map_err(|_| "the file cannot be read".to_owned())
+}
+
+/// The SHA-256 (hex) of `file` and, with `uuids`, the [`macho_uuids`] of those same bytes, in one pass and a small
+/// buffer. A `len` (what the file says it holds) over `cap` is refused before anything is read, and so is a file that
+/// turns out longer than `cap`: it can grow.
+fn digest(file: impl Read, len: u64, cap: u64, uuids: bool) -> std::io::Result<(String, Vec<[u8; 16]>)> {
+    let too_large = || std::io::Error::other("file too large");
+    if len > cap {
+        return Err(too_large());
+    }
+    let mut bytes = Hashing::new(BufReader::with_capacity(64 << 10, file.take(cap + 1)));
+    let found = if uuids { macho_uuids(&mut bytes)? } else { Vec::new() };
+    std::io::copy(&mut bytes, &mut std::io::sink())?;
+    if bytes.at > cap {
+        return Err(too_large());
+    }
+    Ok((bytes.sha.finalize().iter().map(|b| format!("{b:02x}")).collect(), found))
+}
+
+/// Reads `inner` and hashes every byte it gives, so what is parsed on the way is what is hashed: a file read again
+/// for its UUID could be another program by then. An end stays the end, even when the file grows meanwhile.
+struct Hashing<R> {
+    inner: R,
+    sha: Sha256,
+    at: u64,
+    ended: bool,
+}
+
+impl<R: Read> Hashing<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, sha: Sha256::new(), at: 0, ended: false }
+    }
+
+    /// The next `N` bytes; `None` when the file ends first.
+    fn next<const N: usize>(&mut self) -> std::io::Result<Option<[u8; N]>> {
+        let mut out = [0; N];
+        match self.read_exact(&mut out) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            read => read.map(|()| Some(out)),
+        }
+    }
+
+    fn skip(&mut self, n: u64) -> std::io::Result<()> {
+        std::io::copy(&mut self.take(n), &mut std::io::sink()).map(drop)
+    }
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = if self.ended { 0 } else { self.inner.read(buf)? };
+        self.ended |= n == 0 && !buf.is_empty();
+        self.sha.update(buf.get(..n).unwrap_or_default());
+        self.at += n as u64;
+        Ok(n)
+    }
 }
 
 /// `LC_UUID`: the load command that carries a Mach-O image's UUID.
 const LC_UUID: u32 = 0x1b;
 
-/// The `LC_UUID`s of a Mach-O file, one per slice of a universal file; empty when it is not Mach-O or has none.
-fn macho_uuids(bytes: &[u8]) -> Vec<[u8; 16]> {
-    let be32 = |at: usize| Some(u32::from_be_bytes(*bytes.get(at..)?.first_chunk::<4>()?));
-    let be64 = |at: usize| Some(u64::from_be_bytes(*bytes.get(at..)?.first_chunk::<8>()?));
-    let wide = match be32(0) {
-        Some(0xcafe_babe) => false,
-        Some(0xcafe_babf) => true,
-        _ => return thin_uuid(bytes).into_iter().collect(),
+/// The `LC_UUID`s of a Mach-O file, one per slice of a universal file; empty when it is not Mach-O or has none. Read
+/// forward only: slices that overlap (no real program's do) are an error, not a file without UUIDs.
+fn macho_uuids(file: &mut Hashing<impl Read>) -> std::io::Result<Vec<[u8; 16]>> {
+    let Some(magic) = file.next::<4>()? else { return Ok(Vec::new()) };
+    let wide = match u32::from_be_bytes(magic) {
+        0xcafe_babe => false,
+        0xcafe_babf => true,
+        _ => return Ok(thin_uuid(magic, file)?.into_iter().collect()),
     };
-    let slices = be32(4).unwrap_or_default().min(64) as usize;
-    (0..slices)
-        .filter_map(|i| {
-            let at = 8 + i * if wide { 32 } else { 20 };
-            let offset = if wide { be64(at + 8)? } else { u64::from(be32(at + 8)?) };
-            thin_uuid(bytes.get(usize::try_from(offset).ok()?..)?)
-        })
-        .collect()
+    let slices = file.next()?.map_or(0, u32::from_be_bytes).min(64);
+    let mut offsets = Vec::new();
+    for _ in 0..slices {
+        // cputype and cpusubtype, then the offset and the size, and the alignment (with a reserved word when wide).
+        file.skip(8)?;
+        let offset = if wide {
+            file.next()?.map(u64::from_be_bytes)
+        } else {
+            file.next()?.map(|b| u64::from(u32::from_be_bytes(b)))
+        };
+        file.skip(if wide { 16 } else { 8 })?;
+        offsets.extend(offset);
+    }
+    offsets.sort_unstable();
+    let mut found = Vec::new();
+    for offset in offsets {
+        let gap = offset.checked_sub(file.at).ok_or_else(|| std::io::Error::other("overlapping slices"))?;
+        file.skip(gap)?;
+        let Some(magic) = file.next()? else { break };
+        found.extend(thin_uuid(magic, file)?);
+    }
+    Ok(found)
 }
 
-/// The `LC_UUID` of a thin (64- or 32-bit, little-endian) Mach-O image.
-fn thin_uuid(bytes: &[u8]) -> Option<[u8; 16]> {
-    let le32 = |at: usize| Some(u32::from_le_bytes(*bytes.get(at..)?.first_chunk::<4>()?));
-    let mut at = match le32(0)? {
-        0xfeed_facf => 32,
-        0xfeed_face => 28,
-        _ => return None,
+/// The `LC_UUID` of a thin (64- or 32-bit, little-endian) Mach-O image, whose first four bytes were read.
+fn thin_uuid(magic: [u8; 4], file: &mut Hashing<impl Read>) -> std::io::Result<Option<[u8; 16]>> {
+    let rest = match u32::from_le_bytes(magic) {
+        0xfeed_facf => 12,
+        0xfeed_face => 8,
+        _ => return Ok(None),
     };
-    for _ in 0..le32(16)?.min(4096) {
-        let (cmd, size) = (le32(at)?, le32(at + 4)? as usize);
-        if cmd == LC_UUID {
-            return bytes.get(at + 8..)?.first_chunk::<16>().copied();
+    // cputype, cpusubtype and filetype; ncmds; then sizeofcmds and flags (and a reserved word in 64-bit).
+    file.skip(12)?;
+    let commands = file.next()?.map_or(0, u32::from_le_bytes).min(4096);
+    file.skip(rest)?;
+    for _ in 0..commands {
+        let (Some(cmd), Some(size)) = (file.next()?, file.next()?) else { break };
+        if u32::from_le_bytes(cmd) == LC_UUID {
+            return file.next();
         }
-        if size < 8 {
-            return None;
-        }
-        at = at.checked_add(size)?;
+        let Some(body) = u32::from_le_bytes(size).checked_sub(8) else { break };
+        file.skip(u64::from(body))?;
     }
-    None
+    Ok(None)
 }
 
 #[cfg(test)]

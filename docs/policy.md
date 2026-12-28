@@ -28,6 +28,7 @@ sandbox, which must not reach the agent's socket or state directories, together 
 - **A plain program.** "Always" is remembered in `policy.json` by the program's path (as the kernel reports it) and
   content hash. A changed program asks again. On Linux the running image is hashed (`/proc/<pid>/exe`). On macOS the
   file at the path must carry the running image's `LC_UUID`. A file without one is trusted by path and content.
+  A program or script over 64 MiB is not hashed: its caller is unknown.
 - **A script run by an interpreter or shell.** The question says which script the process "claims to run". "Always"
   lasts for that process only, in the agent's memory, until it exits or the profile locks or the agent stops. It is
   never written to disk, and script entries an older build wrote to `policy.json` are ignored.
