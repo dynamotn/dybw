@@ -108,6 +108,8 @@ fn run_on(passwd: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     // First, before any other work: nothing may attach to the agent and read its memory.
     eprint!("{}", hardening::report(&hardening::harden()));
     init_logging();
+    let (files, failed) = hardening::raise_nofile();
+    failed.iter().for_each(|why| tracing::warn!("the limit on open files stays at {files}: {why}"));
     let trust = trust::trust_on(passwd)?;
     let home = trust.home.clone().expect("trust() sets the home");
     let var = |name: &str| std::env::var_os(name);
@@ -124,7 +126,8 @@ fn run_on(passwd: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     let companion = trust.exe.as_deref().and_then(|exe| std::fs::canonicalize(exe.with_file_name("dybw")).ok());
     let resolver = Arc::new(caller::Resolver::new(Arc::new(dybw_peer::Os), harnesses).with_companion(companion));
     let audit = Arc::new(audit::FileAudit::new(&paths::audit_path(&home), user.uid));
-    let agent = Arc::new(agent::Agent::new(config, home, user, real_spawn(trust, touch_id), resolver, audit));
+    let agent = agent::Agent::new(config, home, user, real_spawn(trust, touch_id), resolver, audit);
+    let agent = Arc::new(agent.with_requests(requests_for(files)));
     let confirm = Arc::new(ssh_agent::Confirm(agent.clone()));
     let ssh = Arc::new(ssh_agent::SshAgent::new(agent.clone(), ssh_profiles, confirm));
     let _ = agent.ssh.set(Arc::downgrade(&ssh));
@@ -132,6 +135,12 @@ fn run_on(passwd: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     let served = runtime.block_on(server::serve(agent, listener, Some((ssh_listener, ssh)), stop_signal()));
     drop(lock);
     served.map_err(anyhow::Error::from)
+}
+
+/// How many requests to serve at once under a limit of `files` open files: at most half of it, so SSH clients, the
+/// audit, the pinentry and the network keep theirs even when the limit could not be raised.
+fn requests_for(files: u64) -> usize {
+    usize::try_from(files / 2).unwrap_or(usize::MAX).min(agent::MAX_REQUESTS)
 }
 
 /// Workers with the real host: the HTTP port, the trusted pinentry of their profile, and Touch ID for confirmations
@@ -191,6 +200,15 @@ mod tests {
         // Stopping again is harmless.
         worker.stop(std::time::Instant::now()).await;
         assert!(!worker.is_alive());
+    }
+
+    #[test]
+    fn the_request_cap_fits_the_open_files() {
+        assert_eq!(super::requests_for(10240), crate::agent::MAX_REQUESTS);
+        assert_eq!(super::requests_for(u64::MAX), crate::agent::MAX_REQUESTS);
+        assert_eq!(super::requests_for(256), 128, "launchd's limit, not raised");
+        let all = 128 + crate::agent::SPARE_CONNECTIONS + crate::ssh_agent::MAX_CONNECTIONS;
+        assert!(256 - all >= 32, "and every connection there can be leaves some for the rest");
     }
 
     #[test]

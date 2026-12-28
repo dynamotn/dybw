@@ -10,7 +10,7 @@ use dybw_native::fsutil::User;
 use dybw_proto::{
     AgentError, Field, KeychainCopy, KeychainSkip, Op, Part, PolicyAction, Reply, Sealed, Select, Target,
 };
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 use crate::caller::{Caller, Resolved, Resolver};
@@ -30,6 +30,12 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a shutdown lets connections in flight finish before it cancels them: a request may be waiting on a
 /// pinentry or the network.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most requests served at once on the main socket, `lock` and `agent stop` aside. Each may wait minutes for the user,
+/// with its connection open.
+pub const MAX_REQUESTS: usize = 512;
+/// Connections accepted beyond [`MAX_REQUESTS`]: room to read what a client wants when that many requests wait.
+pub const SPARE_CONNECTIONS: usize = 32;
 
 /// Starts the worker of a profile: the real host in the agent, a fake in tests.
 pub type Spawn = Box<dyn Fn(Ctx) -> Worker + Send + Sync>;
@@ -135,6 +141,12 @@ pub struct Agent {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) read_timeout: Duration,
     pub(crate) drain_timeout: Duration,
+    /// One permit per connection of the main socket, taken before it is accepted: past them, clients wait in the
+    /// socket's queue and hold no descriptor here.
+    pub(crate) slots: Arc<Semaphore>,
+    /// One permit per request served; `lock` and `agent stop` need none. Fewer than `slots`, and a request that gets
+    /// none is refused at once, not kept waiting: so there is always a connection for a `lock` to come in on.
+    pub(crate) requests: Semaphore,
     spawn: Spawn,
     /// Who is asking: the peer's invoker, an AI class or nobody we can name.
     pub(crate) resolver: Arc<Resolver>,
@@ -173,6 +185,8 @@ impl Agent {
             clock,
             read_timeout: READ_TIMEOUT,
             drain_timeout: DRAIN_TIMEOUT,
+            slots: Arc::new(Semaphore::new(MAX_REQUESTS + SPARE_CONNECTIONS)),
+            requests: Semaphore::new(MAX_REQUESTS),
             spawn,
             resolver,
             audit,
@@ -185,6 +199,13 @@ impl Agent {
             stop: Notify::new(),
             closed: AtomicBool::new(false),
         }
+    }
+
+    /// Serve at most `requests` requests at once ([`MAX_REQUESTS`] by default).
+    pub fn with_requests(mut self, requests: usize) -> Agent {
+        self.slots = Arc::new(Semaphore::new(requests + SPARE_CONNECTIONS));
+        self.requests = Semaphore::new(requests);
+        self
     }
 
     /// The live workers; a poisoned lock means a panic elsewhere, and the map is still sound.

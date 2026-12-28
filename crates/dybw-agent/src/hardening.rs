@@ -1,9 +1,9 @@
 //! Process hardening at start: no core dump anywhere, no ptrace attach (Linux `PR_SET_DUMPABLE`, macOS
 //! `PT_DENY_ATTACH` through `dybw-peer`, a no-op elsewhere). Running the agent under a debugger on macOS kills it.
-//! A failure is reported and the agent keeps running.
+//! A failure is reported and the agent keeps running. Also the limit on open files, raised for the connections.
 
 use rustix::io::Errno;
-use rustix::process::{Resource, Rlimit, setrlimit};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 /// What could not be set, for the caller to report.
 pub fn harden() -> Vec<String> {
@@ -15,6 +15,26 @@ fn harden_with(deny_attach: impl FnOnce() -> Result<(), dybw_peer::Error>) -> Ve
     let none = Rlimit { current: Some(0), maximum: Some(0) };
     let denied = deny_attach().err().map(|e| format!("PT_DENY_ATTACH: {e}"));
     [denied, failure("RLIMIT_CORE", setrlimit(Resource::Core, none)), dumpable()].into_iter().flatten().collect()
+}
+
+/// The open files the agent asks for: macOS' `OPEN_MAX`, over which it refuses a soft limit. launchd gives 256.
+const NOFILE: u64 = 10240;
+
+/// Raise the soft limit on open files to [`NOFILE`] or the hard limit, whichever is lower; one already higher stays.
+/// The limit in force after it, and what failed. A child (the pinentry) inherits it, but starts with its three
+/// standard descriptors only, and the limit is finite: neither `select` nor a loop closing every descriptor suffers.
+pub fn raise_nofile() -> (u64, Option<String>) {
+    raise_nofile_with(getrlimit(Resource::Nofile), |limit| setrlimit(Resource::Nofile, limit))
+}
+
+fn raise_nofile_with(now: Rlimit, set: impl FnOnce(Rlimit) -> Result<(), Errno>) -> (u64, Option<String>) {
+    let soft = now.current.unwrap_or(u64::MAX);
+    let wanted = now.maximum.unwrap_or(u64::MAX).min(NOFILE);
+    if soft >= wanted {
+        return (soft, None);
+    }
+    let failed = failure("RLIMIT_NOFILE", set(Rlimit { current: Some(wanted), maximum: now.maximum }));
+    (if failed.is_some() { soft } else { wanted }, failed)
 }
 
 #[cfg(target_os = "linux")]
@@ -64,6 +84,42 @@ mod tests {
         assert_eq!(called.get(), 1);
         assert!(failed.first().is_some_and(|f| f.starts_with("PT_DENY_ATTACH: ")), "{failed:?}");
         assert!(harden_with(|| Ok(())).is_empty());
+    }
+
+    #[test]
+    fn the_file_limit_is_raised_never_lowered_and_a_failure_keeps_the_old_one() {
+        let limit = |current, maximum| Rlimit { current, maximum };
+        let raise = |now: Rlimit| {
+            let asked = std::cell::Cell::new(None);
+            let hard = now.maximum;
+            let (got, failed) = raise_nofile_with(now, |l| {
+                asked.set(l.current);
+                assert_eq!(l.maximum, hard, "the hard limit stays");
+                Ok(())
+            });
+            assert_eq!(failed, None);
+            (got, asked.get())
+        };
+        assert_eq!(raise(limit(Some(256), None)), (10240, Some(10240)), "launchd's");
+        assert_eq!(raise(limit(Some(256), Some(4096))), (4096, Some(4096)));
+        assert_eq!(raise(limit(Some(65536), Some(1 << 20))), (65536, None));
+        assert_eq!(raise(limit(None, None)), (u64::MAX, None));
+        let (got, failed) = raise_nofile_with(limit(Some(256), None), |_| Err(Errno::INVAL));
+        assert_eq!((got, failed), (256, Some(format!("RLIMIT_NOFILE: {}", Errno::INVAL))));
+    }
+
+    #[test]
+    fn a_child_started_after_the_raise_gets_the_standard_descriptors_only() {
+        let (limit, failed) = raise_nofile();
+        assert_eq!(failed, None);
+        assert_eq!(getrlimit(Resource::Nofile).current, Some(limit).filter(|l| *l != u64::MAX));
+        // Many files open here, as with hundreds of clients waiting: none reaches the child.
+        let open: Vec<_> = (0..300).map_while(|_| std::fs::File::open("/dev/null").ok()).collect();
+        assert_eq!(open.len(), 300);
+        let out = std::process::Command::new("/bin/ls").arg("/dev/fd").output();
+        let listed = out.map(|o| String::from_utf8_lossy(&o.stdout).lines().count()).unwrap_or_default();
+        // The three, and what `ls` itself opens to list them.
+        assert!((3..10).contains(&listed), "{listed} descriptors");
     }
 
     #[test]

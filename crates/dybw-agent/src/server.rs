@@ -8,6 +8,7 @@ use std::time::Duration;
 use dybw_proto::{AgentError, MAX_FRAME, Op, Reply, Request, Response, decode_request, encode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
@@ -48,12 +49,14 @@ pub async fn serve(
         let Some((listener, state)) = &ssh else { return std::future::pending().await };
         let mut accept = || -> Accepting<'_> { Box::pin(async { listener.accept().await.map(|(stream, _)| stream) }) };
         let on = |stream| -> Handling { Box::pin(crate::ssh_agent::handle(state.clone(), stream)) };
-        accept_loop(&mut accept, &on, &mut ssh_handlers).await
+        // Its handler has a cap of its own, which closes a surplus connection at once.
+        let uncapped = Arc::new(Semaphore::new(Semaphore::MAX_PERMITS));
+        accept_loop(&mut accept, &on, &uncapped, &mut ssh_handlers).await
     };
     let out = tokio::select! {
         out = shutdown => out,
         () = agent.stop.notified() => Ok(()),
-        out = accept_loop(&mut accept, &on, &mut handlers) => out,
+        out = accept_loop(&mut accept, &on, &agent.slots, &mut handlers) => out,
         out = ssh_loop => out,
     };
     ticker.abort();
@@ -103,13 +106,25 @@ fn transient(e: &std::io::Error) -> bool {
 
 /// Ends only on an accept error that does not pass (a dead socket): better to stop than to spin. A transient one
 /// (out of descriptors, ...) is logged and retried after [`ACCEPT_BACKOFF`]. Each connection is served by `on` in a
-/// task of `handlers`. Trait objects, not generics, so both sockets and the test share one body.
-async fn accept_loop(accept: &mut Accept<'_>, on: &On<'_>, handlers: &mut JoinSet<()>) -> std::io::Result<()> {
+/// task of `handlers` that holds one of `slots`, taken before the accept. Trait objects, not generics, so both sockets
+/// and the test share one body.
+async fn accept_loop(
+    accept: &mut Accept<'_>,
+    on: &On<'_>,
+    slots: &Arc<Semaphore>,
+    handlers: &mut JoinSet<()>,
+) -> std::io::Result<()> {
     loop {
         while handlers.try_join_next().is_some() {}
+        // Never closed, so never an error.
+        let slot = slots.clone().acquire_owned().await;
         match accept().await {
             Ok(stream) => {
-                handlers.spawn(on(stream));
+                let served = on(stream);
+                handlers.spawn(async move {
+                    served.await;
+                    drop(slot);
+                });
             }
             Err(e) if transient(&e) => {
                 tracing::warn!(%e, "accept failed, trying again shortly");
@@ -141,7 +156,14 @@ pub async fn handle(agent: Arc<Agent>, mut stream: UnixStream) -> bool {
     let Some(who) = identify(&agent, &stream, false).await else { return false };
     let Some(request) = read_request(&mut stream, agent.read_timeout).await else { return false };
     let stop = request.op == Op::StopAgent;
-    let reply = agent.dispatch_for(request.op, &who).await;
+    // A `lock` and a stop are served however many requests wait on the user: they are what ends the wait.
+    let turn = agent.requests.try_acquire();
+    let reply = if turn.is_ok() || matches!(request.op, Op::Lock { .. } | Op::StopAgent) {
+        agent.dispatch_for(request.op, &who).await
+    } else {
+        tracing::warn!("too many requests at once: refused one");
+        Reply::Error { error: AgentError::Internal }
+    };
     // A refused stop (an AI-class caller) stops nothing.
     let stop = stop && reply == Reply::Done;
     respond(&mut stream, reply, agent.read_timeout).await;
@@ -197,6 +219,7 @@ mod tests {
     use crate::agent::testing::{agent, me};
     use dybw_proto::{Secret, decode_response};
     use tokio::net::UnixStream as Tokio;
+    use tokio::task::JoinHandle;
 
     fn frame(json: &str) -> Vec<u8> {
         let mut out = (json.len() as u32).to_be_bytes().to_vec();
@@ -238,10 +261,41 @@ mod tests {
             })
         };
         let mut handlers = JoinSet::new();
-        let e = accept_loop(&mut accept, &on, &mut handlers).await.unwrap_err();
+        let e = accept_loop(&mut accept, &on, &slots(8), &mut handlers).await.unwrap_err();
         assert_eq!(e.to_string(), "out of descriptors");
         while handlers.join_next().await.is_some() {}
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    fn slots(n: usize) -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(n))
+    }
+
+    #[tokio::test]
+    async fn past_the_slots_a_client_is_not_even_accepted_until_one_is_done() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (accepted, done) = (Arc::new(AtomicUsize::new(0)), slots(0));
+        let looped = tokio::spawn({
+            let (accepted, done) = (accepted.clone(), done.clone());
+            async move {
+                let mut accept = || -> Accepting<'_> {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(Tokio::pair().unwrap().0) })
+                };
+                let on = |_| -> Handling {
+                    let done = done.clone();
+                    Box::pin(async move { done.acquire().await.unwrap().forget() })
+                };
+                accept_loop(&mut accept, &on, &slots(3), &mut JoinSet::new()).await
+            }
+        });
+        for (finished, expected) in [(0, 3), (2, 5)] {
+            done.add_permits(finished);
+            // Time enough for one accept too many to show.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(accepted.load(Ordering::SeqCst), expected);
+        }
+        looped.abort();
     }
 
     #[tokio::test]
@@ -375,7 +429,8 @@ mod tests {
             })
         };
         let (mut handlers, started) = (JoinSet::new(), std::time::Instant::now());
-        let e = accept_loop(&mut accept, &on, &mut handlers).await.unwrap_err();
+        // One slot: a failed accept gives it back.
+        let e = accept_loop(&mut accept, &on, &slots(1), &mut handlers).await.unwrap_err();
         assert_eq!(e.to_string(), "dead socket", "out of descriptors and an aborted connection pass");
         assert!(started.elapsed() >= 2 * ACCEPT_BACKOFF, "each after a pause");
         while handlers.join_next().await.is_some() {}
@@ -461,6 +516,66 @@ mod tests {
         assert_eq!(stopped, Reply::Done);
         assert!(matches!(slow.await.unwrap(), Reply::Status { .. }), "the connection in flight was served, not cut");
         served.await.unwrap().unwrap();
+    }
+
+    /// `op` over the real socket of [`crowded`].
+    fn asked(dir: &tempfile::TempDir, op: Op) -> JoinHandle<Reply> {
+        let path = dir.path().join("run/agent.sock");
+        tokio::task::spawn_blocking(move || ask(&path, op))
+    }
+
+    /// A `serve` with room for two requests, both unlocks waiting on a pinentry nobody answers.
+    async fn crowded() -> (tempfile::TempDir, Arc<Agent>, JoinHandle<std::io::Result<()>>, Vec<JoinHandle<Reply>>) {
+        use crate::agent::testing::{agent_world, seed_credentials};
+        let dir = tempfile::Builder::new().prefix("d").tempdir_in("/tmp").unwrap();
+        let (agent, _, host) = agent_world(dir.path());
+        let agent = Arc::new(Arc::into_inner(agent).unwrap().with_requests(2));
+        seed_credentials(&agent, "work");
+        host.answer(crate::host::fake::Answer::Hang);
+        let (listener, lock) = crate::socket::bind(&dir.path().join("run"), me()).unwrap();
+        let served = tokio::spawn({
+            let agent = agent.clone();
+            async move {
+                let _lock = lock;
+                serve(agent, listener, None, std::future::pending::<std::io::Result<()>>()).await
+            }
+        });
+        let waiting = (0..2).map(|_| asked(&dir, Op::Unlock { profile: None })).collect();
+        let full = || agent.requests.available_permits() == 0 && !host.world().asked.is_empty();
+        crate::read_tests::until(full).await;
+        (dir, agent, served, waiting)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lock_gets_through_while_every_request_waits_on_a_question() {
+        let (dir, agent, served, waiting) = crowded().await;
+        // More requests than there are spare connections: each is refused at once and waits for nothing.
+        let more = 2 * crate::agent::SPARE_CONNECTIONS;
+        let more: Vec<_> = (0..more).map(|_| asked(&dir, Op::Status { profile: None })).collect();
+        for refused in more {
+            assert_eq!(refused.await.unwrap(), Reply::Error { error: AgentError::Internal });
+        }
+        let lock = asked(&dir, Op::Lock { target: dybw_proto::Target::All });
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), lock).await.unwrap().unwrap(), Reply::Done);
+        // It ended the wait, and the places are free again.
+        for w in waiting {
+            assert_eq!(w.await.unwrap(), Reply::Error { error: AgentError::Locked });
+        }
+        crate::read_tests::until(|| agent.requests.available_permits() == 2).await;
+        assert!(matches!(asked(&dir, Op::Status { profile: None }).await.unwrap(), Reply::Status { .. }));
+        agent.stop.notify_one();
+        served.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_gets_through_while_every_request_waits_on_a_question() {
+        let (dir, agent, served, _waiting) = crowded().await;
+        let stop = asked(&dir, Op::StopAgent);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), stop).await.unwrap().unwrap(), Reply::Done);
+        // A lock ends the two unlocks, so nothing is left to drain.
+        assert_eq!(agent.dispatch(Op::Lock { target: dybw_proto::Target::All }).await, Reply::Done);
+        served.await.unwrap().unwrap();
+        assert_eq!(agent.worker_count(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
