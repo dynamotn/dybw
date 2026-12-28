@@ -635,6 +635,9 @@ pub enum AgentError {
     /// `dybw keychain` on a system without the macOS Keychain.
     #[error("the Keychain mirror is macOS only (Linux apps read the vault through bwss)")]
     MacOsOnly,
+    /// The agent already serves as many requests as it takes at once, most of them waiting for the user.
+    #[error("the agent is busy: too many requests are waiting (answer the open question, or run `dybw lock`)")]
+    Busy,
 }
 
 /// What the agent answers.
@@ -1222,6 +1225,7 @@ mod tests {
             (Config, "the configuration is invalid"),
             (Internal, "internal agent error"),
             (MacOsOnly, "the Keychain mirror is macOS only (Linux apps read the vault through bwss)"),
+            (Busy, "the agent is busy: too many requests are waiting (answer the open question, or run `dybw lock`)"),
         ];
         for (e, msg) in all {
             assert_eq!(e.to_string(), msg);

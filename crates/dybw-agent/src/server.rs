@@ -162,7 +162,7 @@ pub async fn handle(agent: Arc<Agent>, mut stream: UnixStream) -> bool {
         agent.dispatch_for(request.op, &who).await
     } else {
         tracing::warn!("too many requests at once: refused one");
-        Reply::Error { error: AgentError::Internal }
+        Reply::Error { error: AgentError::Busy }
     };
     // A refused stop (an AI-class caller) stops nothing.
     let stop = stop && reply == Reply::Done;
@@ -553,7 +553,7 @@ mod tests {
         let more = 2 * crate::agent::SPARE_CONNECTIONS;
         let more: Vec<_> = (0..more).map(|_| asked(&dir, Op::Status { profile: None })).collect();
         for refused in more {
-            assert_eq!(refused.await.unwrap(), Reply::Error { error: AgentError::Internal });
+            assert_eq!(refused.await.unwrap(), Reply::Error { error: AgentError::Busy });
         }
         let lock = asked(&dir, Op::Lock { target: dybw_proto::Target::All });
         assert_eq!(tokio::time::timeout(Duration::from_secs(5), lock).await.unwrap().unwrap(), Reply::Done);
