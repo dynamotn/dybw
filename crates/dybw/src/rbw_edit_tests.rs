@@ -5,6 +5,7 @@
 #![expect(clippy::unwrap_used, clippy::indexing_slicing, reason = "tests")]
 
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 
 use dybw_proto::{Op, RbwItem, Reply, Sealed};
@@ -180,10 +181,9 @@ fn a_failing_empty_or_unreadable_edit_writes_nothing_and_leaves_nothing_behind()
     let ed = editor(w.path(), "ed", &format!("{RECORD}\nexit 3"));
     let (_, _, err) = with_editor(vec![], &ed, &["add", "n"]).0;
     let file = format!("{}/rbw", read(w.path(), "dir").trim());
-    assert_eq!(
-        err,
-        format!("rbw add: failed to run editor {} {file}: ExitStatus(unix_wait_status(768))\n", ed.display())
-    );
+    // Its `Debug` text differs between toolchains (rustc 1.101 adds "exit status: 3").
+    let status = std::process::ExitStatus::from_raw(3 << 8);
+    assert_eq!(err, format!("rbw add: failed to run editor {} {file}: {status:?}\n", ed.display()));
 }
 
 #[test]
