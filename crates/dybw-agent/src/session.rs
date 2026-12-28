@@ -472,11 +472,15 @@ pub(crate) async fn unlock_with_key(
 }
 
 /// Whether the user key still opens the account in `sync` (ADR 0006): a rotation, seen at a sync, makes it fail.
-/// Local only; nothing is saved but a higher security version, as any unlock saves it.
+/// Local only; nothing is saved but a higher security version, as any unlock saves it. The core reads only `profile`
+/// here (the wrapped private key, the security state): the rest of `sync`, the whole vault, is not copied.
 pub(crate) async fn key_still_opens(ctx: &Ctx, user: &SymmetricKey, sync: &Value) -> bool {
     let Ok(user) = SymmetricKey::from_bytes(&user.to_bytes()) else { return false };
     let storage = ctx.storage();
-    profile::unlock_vault_with_key_cached(sync.clone(), &storage, user, &AwsLcRsa, &Organizations::None).await.is_ok()
+    let account = serde_json::json!({ "profile": sync.get("profile") });
+    #[cfg(test)]
+    tests::COPIED.set(account.to_string().len());
+    profile::unlock_vault_with_key_cached(account, &storage, user, &AwsLcRsa, &Organizations::None).await.is_ok()
 }
 
 /// A fresh `/sync` with the stored API key, for the server an unlock opened. The caller installs it, and keeps it
@@ -557,6 +561,25 @@ mod tests {
             user: User { uid: rustix::process::geteuid().as_raw(), groups: None },
             audit: std::sync::Arc::new(crate::policy::NoAudit),
         }
+    }
+
+    thread_local! {
+        /// The JSON bytes of the document [`key_still_opens`] last copied for the core.
+        pub(super) static COPIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[tokio::test]
+    async fn the_key_check_after_a_sync_copies_the_account_and_not_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path());
+        let mut sync: Value = serde_json::from_str(include_str!("../tests/fixtures/org-vault.json")).unwrap();
+        let user = SymmetricKey::from_bytes(&[7; 64]).unwrap();
+        assert!(!key_still_opens(&ctx, &user, &sync).await, "not this account's key");
+        let copied = COPIED.get();
+        assert!(copied > 500 && copied < sync["profile"].to_string().len() + 20, "the account: {copied}");
+        sync["ciphers"] = Value::Array(vec![sync["ciphers"][0].clone(); 1000]);
+        assert!(!key_still_opens(&ctx, &user, &sync).await);
+        assert_eq!(COPIED.get(), copied, "a bigger vault copies no more");
     }
 
     #[tokio::test]
