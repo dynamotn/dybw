@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::pin::{audit_as, audit_via, binding};
 use crate::caller::Caller;
 use crate::host::Host;
+use crate::paths::remove_secret;
 use crate::policy::Verdict;
 use crate::session::{self, Ctx, Session};
 
@@ -45,9 +46,9 @@ pub(super) fn enrolled(ctx: &Ctx) -> bool {
     path(ctx).exists()
 }
 
-/// Delete the protector: whether there was one. The enclave key needs no cleanup: its handle was only in the file.
+/// Delete the protector, with the copies interrupted writes of it left: whether there was one. The enclave key needs no cleanup: its handle was only in the file.
 pub(super) fn delete(ctx: &Ctx) -> bool {
-    std::fs::remove_file(path(ctx)).is_ok()
+    remove_secret(&path(ctx))
 }
 
 /// [`delete`], saying why in the log and the audit (`unlock-biometric-dropped`).

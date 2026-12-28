@@ -48,10 +48,36 @@ impl ProfilePaths {
             device: state.join("devices/dybw"),
             unlock: state.join("unlock"),
             keychain: state.join("keychain"),
-            // A stem of its own: the atomic write's temporary file (`<stem>.tmp<pid>`) must differ from the switch's.
+            // A stem of its own: the pinned dybw-native replaces the extension for its temporary file (`<stem>.tmp<pid>`),
+            // which must differ from the switch's. Newer ones keep the whole name (`<name>.tmp<pid>-<n>`).
             keychain_report: state.join("keychain-report.json"),
             cache: home.join(".cache/dybw/profiles").join(&profile.name),
             state,
+        }
+    }
+}
+
+/// Delete the secret file `path` and what writes of it left behind ([`remove_leftovers`]): whether there was such a file.
+pub(crate) fn remove_secret(path: &Path) -> bool {
+    let removed = std::fs::remove_file(path).is_ok();
+    remove_leftovers(path);
+    removed
+}
+
+/// Delete the temporary files of atomic writes of `path` that a killed process left: `<name>.tmp<pid>` (the pinned
+/// dybw-native, for a name without an extension) and `<name>.tmp<pid>-<n>` (newer ones), and no other file. The old
+/// name of a file with an extension is not its own (`login` and `login.pending` share `login.tmp<pid>`): it goes with
+/// the file without one. No write of `path` may be running.
+pub(crate) fn remove_leftovers(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else { return };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let ours = |file: &str| {
+        let rest = file.strip_prefix(name).and_then(|r| r.strip_prefix(".tmp"));
+        rest.is_some_and(|r| r.split_once('-').map_or(number(r), |(pid, n)| number(pid) && number(n)))
+    };
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_some_and(ours) {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -87,6 +113,7 @@ pub(crate) fn test_profile(name: &str) -> Profile {
 }
 
 #[cfg(test)]
+#[expect(clippy::unwrap_used, reason = "tests")]
 mod tests {
     use super::*;
     use std::path::Path;
@@ -105,9 +132,44 @@ mod tests {
         assert_eq!(p.unlock, Path::new("/h/.local/state/dybw/profiles/w/unlock"));
         assert_eq!(p.keychain, Path::new("/h/.local/state/dybw/profiles/w/keychain"));
         assert_eq!(p.keychain_report, Path::new("/h/.local/state/dybw/profiles/w/keychain-report.json"));
-        // `write_atomic` writes `path.with_extension("tmp<pid>")` first: the two files never share one.
+        // The pinned `write_atomic` writes `path.with_extension("tmp<pid>")` first (a newer one appends `.tmp<pid>-<n>` to
+        // the whole name): the two files never share one.
         assert_ne!(p.keychain.with_extension("tmp1"), p.keychain_report.with_extension("tmp1"));
         assert_eq!(p.cache, Path::new("/h/.cache/dybw/profiles/w"));
+    }
+
+    #[test]
+    fn a_secret_goes_with_its_own_leftovers_and_no_other_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = ["login", "login.tmp12", "login.tmp12-0", "login.tmp7-345"];
+        let others = [
+            "login.pending",
+            "login.pending.tmp12-0",
+            "login.tmp",
+            "login.tmp-1",
+            "login.tmp12-",
+            "login.tmp12x",
+            "login.tmp12-0-1",
+            "login2.tmp12",
+            "xlogin.tmp12",
+            "biometric.tmp12",
+        ];
+        own.iter().chain(&others).for_each(|n| std::fs::write(dir.path().join(n), "x").unwrap());
+        let left = || {
+            let names = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+            names.collect::<std::collections::BTreeSet<_>>()
+        };
+        assert!(remove_secret(&dir.path().join("login")));
+        assert_eq!(left(), others.map(str::to_owned).into());
+        assert!(!remove_secret(&dir.path().join("login")), "there is none now");
+        // A leftover goes even when the file itself is gone; the shared old name is not the pending file's.
+        std::fs::write(dir.path().join("login.tmp12"), "x").unwrap();
+        assert!(remove_secret(&dir.path().join("login.pending")));
+        assert!(left().contains("login.tmp12") && !left().contains("login.pending.tmp12-0"));
+        assert!(!remove_secret(&dir.path().join("login")));
+        assert!(!left().contains("login.tmp12"));
+        assert!(!remove_secret(Path::new("/")));
+        assert!(!remove_secret(&dir.path().join("missing/login")));
     }
 
     #[test]

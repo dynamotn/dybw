@@ -65,7 +65,10 @@ impl Credentials {
 
     pub fn store(&self, path: &Path) -> anyhow::Result<()> {
         let text = Zeroizing::new(toml::to_string(self)?);
-        write_private(path, text.as_bytes()).with_context(|| path.display().to_string())
+        write_private(path, text.as_bytes()).with_context(|| path.display().to_string())?;
+        // Nothing deletes a stored key; a new one replaces it, so the copies interrupted writes left go now.
+        crate::paths::remove_leftovers(path);
+        Ok(())
     }
 }
 
@@ -122,6 +125,18 @@ mod tests {
     fn debug_is_redacted() {
         let shown = format!("{:?}", creds());
         assert!(shown.contains("cid") && shown.contains("<redacted>") && !shown.contains("csecret"), "{shown}");
+    }
+
+    #[test]
+    fn a_new_key_clears_the_copies_interrupted_writes_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        ["credentials.tmp1", "credentials.tmp1-2", "policy.tmp1"]
+            .iter()
+            .for_each(|n| std::fs::write(file(n), "x").unwrap());
+        creds().store(&file("credentials")).unwrap();
+        assert!(!file("credentials.tmp1").exists() && !file("credentials.tmp1-2").exists());
+        assert!(file("policy.tmp1").exists() && file("credentials").exists());
     }
 
     #[test]

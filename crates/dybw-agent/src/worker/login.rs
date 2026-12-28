@@ -27,6 +27,7 @@ use super::pin::{PIN_KDF, audit_as, binding, the_agent};
 use super::{Shared, error, opened};
 use crate::caller::Caller;
 use crate::host::Host;
+use crate::paths::remove_secret;
 use crate::policy::Verdict;
 use crate::session::{self, Ctx};
 
@@ -61,13 +62,13 @@ pub(super) fn save(ctx: &Ctx, file: &str, blob: &ProtectorBlob) -> std::io::Resu
 
 /// Delete the pending re-wrap, if any.
 pub(super) fn forget_pending(ctx: &Ctx) {
-    let _ = std::fs::remove_file(path(ctx, PENDING));
+    remove_secret(&path(ctx, PENDING));
 }
 
-/// Delete the protector and any pending re-wrap: whether there was one.
+/// Delete the protector and any pending re-wrap, with the copies interrupted writes of them left: whether there was one.
 pub(super) fn delete(ctx: &Ctx) -> bool {
     forget_pending(ctx);
-    std::fs::remove_file(path(ctx, LOGIN)).is_ok()
+    remove_secret(&path(ctx, LOGIN))
 }
 
 /// [`delete`], saying why in the log and the audit (`unlock-login-dropped`).

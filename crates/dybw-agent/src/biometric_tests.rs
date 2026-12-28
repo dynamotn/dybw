@@ -290,6 +290,35 @@ async fn ai_callers_a_mac_without_an_enclave_and_a_failed_enrolment_get_nothing(
 }
 
 #[tokio::test]
+async fn what_a_killed_write_left_goes_with_the_protectors() {
+    let remove = |protector: &str| Op::UnlockRemove { profile: org(), protector: protector.into() };
+    for (op, gone) in [
+        (remove("biometric"), &["biometric"][..]),
+        (remove("login"), &["login", "login.pending"]),
+        (Op::Purge { profile: org() }, &["biometric", "login", "login.pending"]),
+    ] {
+        let (dir, rig) = enrolled().await;
+        let unlock = file(&dir).parent().unwrap().to_owned();
+        // A login protector too: only its file matters here.
+        std::fs::write(unlock.join("login"), "x").unwrap();
+        // The old names, then the new ones; a pending re-wrap's old name is the login's.
+        let left = [
+            ("biometric", "biometric.tmp41"),
+            ("login", "login.tmp41"),
+            ("biometric", "biometric.tmp41-0"),
+            ("login", "login.tmp41-1"),
+            ("login.pending", "login.pending.tmp41-2"),
+        ];
+        left.iter().for_each(|(_, n)| std::fs::write(unlock.join(n), "a wrapped key").unwrap());
+        rig.host.allow();
+        assert_eq!(rig.agent.dispatch(op.clone()).await, Reply::Done);
+        for (of, name) in left {
+            assert_eq!(unlock.join(name).exists(), !gone.contains(&of), "{op:?}: {name}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn remove_purge_and_a_new_login_drop_it() {
     let (dir, rig) = enrolled().await;
     let remove = || Op::UnlockRemove { profile: org(), protector: "biometric".into() };
