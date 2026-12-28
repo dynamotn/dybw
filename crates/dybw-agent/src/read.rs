@@ -50,6 +50,22 @@ pub struct Found {
 #[cfg(test)]
 thread_local! {
     pub(crate) static OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Summaries decrypted so far on this thread.
+    pub(crate) static SUMMARIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The only place a summary is decrypted.
+fn summary(cipher: &Value, vault: &UnlockedVault) -> Result<Summary, Uninspectable> {
+    #[cfg(test)]
+    SUMMARIES.set(SUMMARIES.get() + 1);
+    item::summary(cipher, vault.keys.user(), vault.keys.orgs())
+}
+
+/// [`summary`] with a login's URIs.
+fn summary_with_uris(cipher: &Value, vault: &UnlockedVault) -> Option<item::Lookup> {
+    #[cfg(test)]
+    SUMMARIES.set(SUMMARIES.get() + 1);
+    item::summary_with_uris(cipher, vault.keys.user(), vault.keys.orgs()).ok()
 }
 
 fn open(cipher: &Value, vault: &UnlockedVault) -> Result<Item, Uninspectable> {
@@ -78,7 +94,7 @@ pub(crate) fn ciphers(sync: &Value) -> impl Iterator<Item = &Value> {
 fn summaries(vault: &UnlockedVault) -> Vec<(&Value, Summary)> {
     let mut skipped = 0;
     let rows = ciphers(&vault.sync)
-        .filter_map(|c| match item::summary(c, vault.keys.user(), vault.keys.orgs()) {
+        .filter_map(|c| match summary(c, vault) {
             Ok(s) => Some((c, s)),
             Err(_) => {
                 skipped += 1;
@@ -119,7 +135,7 @@ pub fn list(vault: &UnlockedVault, fields: &[Field], folder: Option<&str>, term:
     let has = |text: &str| term.as_deref().is_none_or(|t| text.to_lowercase().contains(t));
     let rows: Vec<(Summary, Option<Vec<String>>)> = if want(Field::Uri) {
         let uris = |l: &item::Lookup| l.uris.iter().filter_map(|u| text(&u.uri).map(str::to_owned)).collect();
-        let read = |c| item::summary_with_uris(c, vault.keys.user(), vault.keys.orgs()).ok();
+        let read = |c| summary_with_uris(c, vault);
         let row = |l: item::Lookup| {
             let uris = (l.summary.kind == 1).then(|| uris(&l));
             (l.summary, uris)
@@ -155,15 +171,7 @@ pub fn find(vault: &UnlockedVault, q: &Lookup) -> Result<Found, AgentError> {
     let url = url::Url::parse(&q.needle).ok().filter(|u| uuid.is_none() && u.is_special());
     let rows = rows(vault, url.as_ref());
     let folders = folder_names(&vault.sync, vault.keys.user());
-    let found = |r: &Row| Found {
-        id: r.summary.id.clone(),
-        name: r.summary.name.to_string(),
-        user: r.summary.user.as_deref().cloned(),
-        folder: folder_of(&folders, &r.summary).map(str::to_owned),
-        org: r.cipher.get("organizationId").and_then(Value::as_str).map(|id| org_name(vault, id)),
-        reprompt: r.cipher.get("reprompt").and_then(Value::as_u64).is_some_and(|n| n != 0),
-        hidden: r.summary.kind == 1 && r.cipher.get("viewPassword") == Some(&Value::Bool(false)),
-    };
+    let found = |r: &Row| found(vault, &folders, r.cipher, &r.summary);
     let by_id =
         |r: &&Row| r.summary.id == q.needle || uuid.is_some_and(|u| uuid::Uuid::parse_str(&r.summary.id) == Ok(u));
     if let Some(row) = rows.iter().find(by_id) {
@@ -218,6 +226,26 @@ pub fn find(vault: &UnlockedVault, q: &Lookup) -> Result<Found, AgentError> {
     Err(AgentError::Ambiguous { candidates })
 }
 
+/// The item `id` as [`find`] by that id would describe it now, decrypting its summary alone; `None` when it is gone,
+/// in the trash or cannot be read.
+pub fn found_now(vault: &UnlockedVault, id: &str) -> Option<Found> {
+    let cipher = ciphers(&vault.sync).find(|c| c.get("id").and_then(Value::as_str) == Some(id))?;
+    let summary = summary(cipher, vault).ok()?;
+    Some(found(vault, &folder_names(&vault.sync, vault.keys.user()), cipher, &summary))
+}
+
+fn found(vault: &UnlockedVault, folders: &FolderNames, cipher: &Value, summary: &Summary) -> Found {
+    Found {
+        id: summary.id.clone(),
+        name: summary.name.to_string(),
+        user: summary.user.as_deref().cloned(),
+        folder: folder_of(folders, summary).map(str::to_owned),
+        org: cipher.get("organizationId").and_then(Value::as_str).map(|id| org_name(vault, id)),
+        reprompt: cipher.get("reprompt").and_then(Value::as_u64).is_some_and(|n| n != 0),
+        hidden: summary.kind == 1 && cipher.get("viewPassword") == Some(&Value::Bool(false)),
+    }
+}
+
 /// The name `/sync` gives the organization `id`, else the id.
 fn org_name(vault: &UnlockedVault, id: &str) -> String {
     let orgs = vault.sync.pointer("/profile/organizations").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
@@ -238,7 +266,7 @@ fn rows<'a>(vault: &'a UnlockedVault, url: Option<&url::Url>) -> Vec<Row<'a>> {
     let Some(url) = url else {
         return summaries(vault).into_iter().map(|(cipher, summary)| Row { cipher, summary, uri_hit: false }).collect();
     };
-    let read = |c| item::summary_with_uris(c, vault.keys.user(), vault.keys.orgs()).ok();
+    let read = |c| summary_with_uris(c, vault);
     let hit =
         |uris: &[item::Uri]| uris.iter().any(|u| text(&u.uri).is_some_and(|uri| matches_url(uri, u.match_type, url)));
     ciphers(&vault.sync)

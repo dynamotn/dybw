@@ -542,7 +542,13 @@ impl Agent {
     /// Test only: how many items the profile's worker has opened.
     #[cfg(test)]
     pub(crate) async fn opens(&self, profile: &str) -> usize {
-        let Reply::Value { value } = self.on_profile(Some(profile), Cmd::Opens).await else { return usize::MAX };
+        self.count(profile, Cmd::Opens).await
+    }
+
+    /// Test only: what the counter `cmd` of the profile's worker says.
+    #[cfg(test)]
+    pub(crate) async fn count(&self, profile: &str, cmd: Cmd) -> usize {
+        let Reply::Value { value } = self.on_profile(Some(profile), cmd).await else { return usize::MAX };
         value.expose().parse().unwrap_or(usize::MAX)
     }
 

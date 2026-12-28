@@ -221,6 +221,9 @@ pub enum Cmd {
     /// Test only: how many items this worker has opened.
     #[cfg(test)]
     Opens,
+    /// Test only: how many summaries this worker has decrypted.
+    #[cfg(test)]
+    Summaries,
     /// Test only: panic inside a command task.
     #[cfg(test)]
     Panic,
@@ -467,6 +470,10 @@ fn on_msg<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, Msg { cmd, 
         #[cfg(test)]
         Cmd::Opens => {
             return quick(reply, Reply::Value { value: dybw_proto::Secret::new(read::OPENS.get().to_string()) });
+        }
+        #[cfg(test)]
+        Cmd::Summaries => {
+            return quick(reply, Reply::Value { value: dybw_proto::Secret::new(read::SUMMARIES.get().to_string()) });
         }
         Cmd::Exit => {
             lock(shared);
@@ -998,8 +1005,7 @@ fn shows_password(read: &Read) -> bool {
 
 /// The user answered about `found`: it must still be the same item (a sync may have run meanwhile).
 fn same_item(ctx: &Ctx, v: &UnlockedVault, found: &Found) -> Result<(), AgentError> {
-    let now = read::find(v, &Lookup { needle: found.id.clone(), user: None, folder: None, ignorecase: false });
-    if now.as_ref().ok() == Some(found) {
+    if read::found_now(v, &found.id).as_ref() == Some(found) {
         return Ok(());
     }
     tracing::warn!(profile = %ctx.profile.name, id = %found.id, "the item changed while the user was asked");

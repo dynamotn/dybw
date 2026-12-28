@@ -517,6 +517,58 @@ async fn a_peer_that_changes_while_the_user_is_asked_writes_nothing() {
 }
 
 #[tokio::test]
+async fn the_check_after_the_answer_decrypts_one_summary_not_the_vault() {
+    let (_dir, rig) = setup(|_| {}).await;
+    let count = || rig.agent.count("work", crate::worker::Cmd::Summaries);
+    let list = Op::List { profile: w(), fields: vec![], folder: None };
+    let before = count().await;
+    rig.agent.dispatch(list).await;
+    let vault = count().await - before;
+    assert!(vault > 10, "a list decrypts every summary: {vault}");
+    for op in [get_op("x1", Select::Password), history_op("x1"), remove_op("x1")] {
+        let before = count().await;
+        rig.host.allow();
+        let reply = rig.agent.dispatch(op).await;
+        assert!(!matches!(reply, Reply::Error { .. }), "{reply:?}");
+        assert_eq!(count().await - before, vault + 1, "the lookup, then the one item");
+    }
+}
+
+#[tokio::test]
+async fn an_item_renamed_moved_trashed_deleted_or_broken_while_the_user_was_asked_is_not_read() {
+    let changes: [fn(&mut Vec<Value>); 6] = [
+        |l| l.iter_mut().filter(|c| c["id"] == "x1").for_each(|c| c["name"] = json!(enc("Renamed"))),
+        |l| {
+            // Into the folder of the item c1.
+            let folder = l.iter().find(|c| c["id"] == "c1").unwrap()["folderId"].clone();
+            l.iter_mut().filter(|c| c["id"] == "x1").for_each(|c| c["folderId"] = folder.clone());
+        },
+        |l| l.iter_mut().filter(|c| c["id"] == "x1").for_each(|c| c["reprompt"] = json!(1)),
+        |l| l.iter_mut().filter(|c| c["id"] == "x1").for_each(|c| c["deletedDate"] = json!(REV)),
+        |l| l.retain(|c| c["id"] != "x1"),
+        |l| l.iter_mut().filter(|c| c["id"] == "x1").for_each(|c| c["name"] = json!("not a cipher string")),
+    ];
+    for (i, change) in changes.into_iter().enumerate() {
+        let (_dir, rig) = setup(|_| {}).await;
+        rig.host.world().confirms.push_back(Answer::Held);
+        let agent = rig.agent.clone();
+        let pending = tokio::spawn(async move { agent.dispatch(get_op("x1", Select::Password)).await });
+        until(|| rig.host.world().confirmed.len() == 1).await;
+        {
+            let mut w = rig.host.world();
+            let mut list: Vec<Value> = serde_json::from_str(&w.ciphers).unwrap();
+            change(&mut list);
+            w.ciphers = Value::Array(list).to_string();
+        }
+        let sync = Op::Sync { target: dybw_proto::Target::Profile("work".into()) };
+        assert_eq!(rig.agent.dispatch(sync).await, Reply::Done);
+        rig.host.world().release.notify_one();
+        assert_eq!(pending.await.unwrap(), err(AgentError::Denied), "change {i}");
+        assert_eq!(rig.agent.opens("work").await, 0, "change {i}");
+    }
+}
+
+#[tokio::test]
 async fn an_item_changed_by_a_sync_while_the_user_was_asked_is_not_written() {
     let (_dir, rig) = setup(|_| {}).await;
     rig.host.world().confirms.push_back(Answer::Held);
