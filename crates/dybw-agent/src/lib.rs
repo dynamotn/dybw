@@ -109,7 +109,7 @@ fn run_on(passwd: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     eprint!("{}", hardening::report(&hardening::harden()));
     init_logging();
     let (files, failed) = hardening::raise_nofile();
-    failed.iter().for_each(|why| tracing::warn!("the limit on open files stays at {files}: {why}"));
+    eprint!("{}", hardening::report(failed.as_slice()));
     let trust = trust::trust_on(passwd)?;
     let home = trust.home.clone().expect("trust() sets the home");
     let var = |name: &str| std::env::var_os(name);

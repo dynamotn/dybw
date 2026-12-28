@@ -601,7 +601,7 @@ fn hash_file(
     if changed(&md).is_none_or(|t| t > started + TICK) {
         return Err("the invoker's file changed after it started".into());
     }
-    let (hash, found) = digest(&file, md.len(), MAX_HASH_BYTES, uuid.is_some()).map_err(unreadable)?;
+    let (hash, found) = digest(&mut &file, md.len(), MAX_HASH_BYTES, uuid.is_some()).map_err(unreadable)?;
     between();
     if !same_stat(&md, &file.metadata().map_err(unreadable)?) {
         return Err("the invoker's file changed while it was read".into());
@@ -616,7 +616,7 @@ fn hash_file(
 pub fn hash_of(path: &Path) -> Result<String, String> {
     let read = || {
         let file = std::fs::File::open(path)?;
-        digest(&file, file.metadata()?.len(), MAX_HASH_BYTES, false)
+        digest(&mut &file, file.metadata()?.len(), MAX_HASH_BYTES, false)
     };
     read().map(|(hash, _)| hash).map_err(|_| "the file cannot be read".to_owned())
 }
@@ -624,7 +624,7 @@ pub fn hash_of(path: &Path) -> Result<String, String> {
 /// The SHA-256 (hex) of `file` and, with `uuids`, the [`macho_uuids`] of those same bytes, in one pass and a small
 /// buffer. A `len` (what the file says it holds) over `cap` is refused before anything is read, and so is a file that
 /// turns out longer than `cap`: it can grow.
-fn digest(file: impl Read, len: u64, cap: u64, uuids: bool) -> std::io::Result<(String, Vec<[u8; 16]>)> {
+fn digest(file: &mut dyn Read, len: u64, cap: u64, uuids: bool) -> std::io::Result<(String, Vec<[u8; 16]>)> {
     let too_large = || std::io::Error::other("file too large");
     if len > cap {
         return Err(too_large());

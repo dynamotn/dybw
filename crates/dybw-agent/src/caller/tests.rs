@@ -624,7 +624,7 @@ impl Read for Parts<'_> {
 fn hashing_takes_the_same_memory_for_any_size() {
     let big = vec![7; 3 << 20];
     let largest = std::cell::Cell::new(0);
-    let (hash, _) = digest(Parts(vec![&big], &largest), big.len() as u64, MAX_HASH_BYTES, true).unwrap();
+    let (hash, _) = digest(&mut Parts(vec![&big], &largest), big.len() as u64, MAX_HASH_BYTES, true).unwrap();
     assert_eq!(hash, Sha256::digest(&big).iter().map(|b| format!("{b:02x}")).collect::<String>());
     assert!(largest.get() <= 64 << 10, "a small buffer: {}", largest.get());
 }
@@ -635,7 +635,7 @@ fn the_uuid_and_the_hash_are_of_the_same_bytes() {
     // The parts of a file that is cut short when its header is read, and whole again right after: the UUID was not
     // seen, so the hash must not be the whole program's.
     let (head, tail) = whole.split_at(40);
-    let (hash, found) = digest(Parts(vec![head, b"", tail], &seen), 0, MAX_HASH_BYTES, true).unwrap();
+    let (hash, found) = digest(&mut Parts(vec![head, b"", tail], &seen), 0, MAX_HASH_BYTES, true).unwrap();
     assert!(found.is_empty());
     assert_eq!(hash, Sha256::digest(head).iter().map(|b| format!("{b:02x}")).collect::<String>());
 }
@@ -657,8 +657,8 @@ fn a_file_over_the_limit_is_refused_before_it_is_read_and_one_that_grows_past_it
     // Larger than the 16 MiB of older builds.
     assert!(hash_file(sized((16 << 20) + 1), later, None, &|| {}).is_ok());
     // It says 1 byte and gives more than the limit.
-    assert!(digest(std::io::repeat(0), 1, 10, false).is_err());
-    assert!(digest(std::io::repeat(0).take(10), 1, 10, false).is_ok());
+    assert!(digest(&mut std::io::repeat(0), 1, 10, false).is_err());
+    assert!(digest(&mut std::io::repeat(0).take(10), 1, 10, false).is_ok());
 }
 
 #[test]

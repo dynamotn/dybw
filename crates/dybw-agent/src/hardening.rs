@@ -24,16 +24,17 @@ const NOFILE: u64 = 10240;
 /// The limit in force after it, and what failed. A child (the pinentry) inherits it, but starts with its three
 /// standard descriptors only, and the limit is finite: neither `select` nor a loop closing every descriptor suffers.
 pub fn raise_nofile() -> (u64, Option<String>) {
-    raise_nofile_with(getrlimit(Resource::Nofile), |limit| setrlimit(Resource::Nofile, limit))
+    raise_nofile_with(getrlimit(Resource::Nofile), setrlimit)
 }
 
-fn raise_nofile_with(now: Rlimit, set: impl FnOnce(Rlimit) -> Result<(), Errno>) -> (u64, Option<String>) {
+fn raise_nofile_with(now: Rlimit, set: impl FnOnce(Resource, Rlimit) -> Result<(), Errno>) -> (u64, Option<String>) {
     let soft = now.current.unwrap_or(u64::MAX);
     let wanted = now.maximum.unwrap_or(u64::MAX).min(NOFILE);
     if soft >= wanted {
         return (soft, None);
     }
-    let failed = failure("RLIMIT_NOFILE", set(Rlimit { current: Some(wanted), maximum: now.maximum }));
+    let failed =
+        failure("RLIMIT_NOFILE", set(Resource::Nofile, Rlimit { current: Some(wanted), maximum: now.maximum }));
     (if failed.is_some() { soft } else { wanted }, failed)
 }
 
@@ -92,7 +93,7 @@ mod tests {
         let raise = |now: Rlimit| {
             let asked = std::cell::Cell::new(None);
             let hard = now.maximum;
-            let (got, failed) = raise_nofile_with(now, |l| {
+            let (got, failed) = raise_nofile_with(now, |_, l| {
                 asked.set(l.current);
                 assert_eq!(l.maximum, hard, "the hard limit stays");
                 Ok(())
@@ -104,7 +105,7 @@ mod tests {
         assert_eq!(raise(limit(Some(256), Some(4096))), (4096, Some(4096)));
         assert_eq!(raise(limit(Some(65536), Some(1 << 20))), (65536, None));
         assert_eq!(raise(limit(None, None)), (u64::MAX, None));
-        let (got, failed) = raise_nofile_with(limit(Some(256), None), |_| Err(Errno::INVAL));
+        let (got, failed) = raise_nofile_with(limit(Some(256), None), |_, _| Err(Errno::INVAL));
         assert_eq!((got, failed), (256, Some(format!("RLIMIT_NOFILE: {}", Errno::INVAL))));
     }
 

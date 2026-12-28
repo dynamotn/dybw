@@ -279,8 +279,9 @@ mod tests {
             let (accepted, done) = (accepted.clone(), done.clone());
             async move {
                 let mut accept = || -> Accepting<'_> {
-                    accepted.fetch_add(1, Ordering::SeqCst);
-                    Box::pin(async { Ok(Tokio::pair().unwrap().0) })
+                    let nth = accepted.fetch_add(1, Ordering::SeqCst) + 1;
+                    let next = if nth < 6 { Ok(Tokio::pair().unwrap().0) } else { Err(std::io::Error::other("sixth")) };
+                    Box::pin(async { next })
                 };
                 let on = |_| -> Handling {
                     let done = done.clone();
@@ -295,7 +296,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(accepted.load(Ordering::SeqCst), expected);
         }
-        looped.abort();
+        done.add_permits(1);
+        assert_eq!(looped.await.unwrap().unwrap_err().to_string(), "sixth");
     }
 
     #[tokio::test]
