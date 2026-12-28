@@ -620,8 +620,8 @@ dependencies = [
 
 [[package]]
 name = "dybw-core"
-version = "0.1.0"
-source = "git+https://gitlab.com/dynamo-tools/dybw-core.git?rev=02799df2bca3f51dc302e6422baa0eecc8b5a0cf#02799df2bca3f51dc302e6422baa0eecc8b5a0cf"
+version = "1.0.0-rc.1"
+source = "git+https://gitlab.com/dynamo-tools/dybw-core.git?rev=8dbf9f5f9a02368ff63cc350386df3e9f007c441#8dbf9f5f9a02368ff63cc350386df3e9f007c441"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -648,10 +648,11 @@ dependencies = [
 
 [[package]]
 name = "dybw-native"
-version = "0.1.0"
-source = "git+https://gitlab.com/dynamo-tools/dybw-core.git?rev=02799df2bca3f51dc302e6422baa0eecc8b5a0cf#02799df2bca3f51dc302e6422baa0eecc8b5a0cf"
+version = "1.0.0-rc.1"
+source = "git+https://gitlab.com/dynamo-tools/dybw-core.git?rev=8dbf9f5f9a02368ff63cc350386df3e9f007c441#8dbf9f5f9a02368ff63cc350386df3e9f007c441"
 dependencies = [
  "anyhow",
+ "bytes",
  "dybw-core",
  "futures-util",
  "rand",
