@@ -1,12 +1,14 @@
 //! Versioned IPC between `dybw` and `dybw-agent`: a `{ version, op }` envelope
-//! in length-prefixed JSON frames (u32 big-endian length, at most 1 MiB).
+//! in length-prefixed JSON frames (u32 big-endian length, at most 1 MiB for a request and 32 MiB for a reply).
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zeroize::Zeroizing;
 
 pub const PROTOCOL_VERSION: u32 = 1;
-/// Largest frame body either side accepts.
+/// Largest request body.
 pub const MAX_FRAME: usize = 1 << 20;
+/// Largest reply body: a `list` of a big vault. A client from before it takes replies up to [`MAX_FRAME`].
+pub const MAX_REPLY: usize = 32 << 20;
 
 /// An item value that must not leak: zeroed on drop, redacted in `Debug`.
 #[derive(Clone, Serialize, Deserialize)]
@@ -449,12 +451,16 @@ pub struct SshProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSummary {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// A login's URIs when [`Field::Uri`] was asked for; `None` for every other type.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uris: Option<Vec<String>>,
 }
 
@@ -730,9 +736,23 @@ impl Response {
     }
 }
 
+/// What a frame carries, with its size limit.
+pub trait Message: Serialize + DeserializeOwned {
+    /// Largest body, in bytes.
+    const MAX: usize;
+}
+
+impl Message for Request {
+    const MAX: usize = MAX_FRAME;
+}
+
+impl Message for Response {
+    const MAX: usize = MAX_REPLY;
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
-    #[error("frame of {0} bytes exceeds the {MAX_FRAME} byte limit")]
+    #[error("frame of {0} bytes exceeds the size limit")]
     TooLarge(usize),
     /// Position only: serde_json's own text can quote a fragment of the frame, which may be a value.
     #[error("frame is not valid JSON for this type (line {line}, column {column})")]
@@ -753,17 +773,17 @@ impl From<serde_json::Error> for FrameError {
 ///
 /// The body is measured first and written once into a buffer of exactly its size, so the `Vec` never grows (a growing
 /// one would leave freed, unzeroed copies of what it held); the frame is zeroed on drop.
-pub fn encode<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, FrameError> {
+pub fn encode<T: Message>(value: &T) -> Result<Zeroizing<Vec<u8>>, FrameError> {
     let mut count = Count(0);
     serde_json::to_writer(&mut count, value)?;
     let len = count.0;
-    if len > MAX_FRAME {
+    if len > T::MAX {
         return Err(FrameError::TooLarge(len));
     }
     let mut frame = Zeroizing::new(Vec::with_capacity(4 + len));
     frame.extend_from_slice(&[0; 4]);
     serde_json::to_writer(&mut *frame, value)?;
-    // The length fits: it is at most MAX_FRAME. Four bytes for four, so the buffer is not reallocated (nothing
+    // The length fits: it is at most `T::MAX`. Four bytes for four, so the buffer is not reallocated (nothing
     // unzeroed is left behind).
     frame.splice(..4, (len as u32).to_be_bytes());
     Ok(frame)
@@ -785,10 +805,10 @@ impl std::io::Write for Count {
 
 /// The body of the first frame of `buf`: `Ok(None)` while it is incomplete.
 /// An oversize length is refused as soon as the header is in, before any body arrives.
-fn frame_body(buf: &[u8]) -> Result<Option<&[u8]>, FrameError> {
+fn frame_body(buf: &[u8], max: usize) -> Result<Option<&[u8]>, FrameError> {
     let Some(header) = buf.first_chunk::<4>() else { return Ok(None) };
     let len = u32::from_be_bytes(*header) as usize;
-    if len > MAX_FRAME {
+    if len > max {
         return Err(FrameError::TooLarge(len));
     }
     Ok(buf.get(4..4 + len))
@@ -809,12 +829,12 @@ pub fn decode_response(buf: &[u8]) -> Result<Option<(Response, usize)>, FrameErr
     decode_versioned(buf)
 }
 
-fn decode_versioned<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, FrameError> {
+fn decode_versioned<T: Message>(buf: &[u8]) -> Result<Option<(T, usize)>, FrameError> {
     #[derive(Deserialize)]
     struct Peek {
         version: Option<u64>,
     }
-    let Some(body) = frame_body(buf)? else { return Ok(None) };
+    let Some(body) = frame_body(buf, T::MAX)? else { return Ok(None) };
     // Read the version alone first: a newer peer may reshape the rest. Unknown fields are skipped, not buffered.
     if let Some(v) = serde_json::from_slice::<Peek>(body)?.version
         && v != u64::from(PROTOCOL_VERSION)
@@ -872,18 +892,32 @@ mod tests {
 
     #[test]
     fn oversize_value_is_refused_on_encode() {
-        let res = Response::new(Reply::Value { value: Secret::new("x".repeat(MAX_FRAME)) });
+        let res = Response::new(Reply::Value { value: Secret::new("x".repeat(MAX_REPLY)) });
         assert!(matches!(encode(&res), Err(FrameError::TooLarge(_))));
+        let notes = Some(Sealed::new("x".repeat(MAX_FRAME / 2)));
+        let add = Op::Add {
+            profile: None,
+            name: "n".into(),
+            user: None,
+            uris: vec![],
+            folder: None,
+            ask: vec![],
+            password: None,
+            notes,
+        };
+        assert!(matches!(encode(&Request::new(add)), Err(FrameError::TooLarge(_))), "a request keeps its 1 MiB");
     }
 
     #[test]
-    fn exactly_max_frame_is_accepted() {
-        let pad = MAX_FRAME
+    fn exactly_the_largest_reply_is_accepted() {
+        let pad = MAX_REPLY
             - serde_json::to_vec(&Response::new(Reply::Value { value: Secret::new(String::new()) })).unwrap().len();
         let res = Response::new(Reply::Value { value: Secret::new("x".repeat(pad)) });
         let frame = encode(&res).unwrap();
-        assert_eq!(frame.len(), 4 + MAX_FRAME);
+        assert_eq!(frame.len(), 4 + MAX_REPLY);
         assert!(decode_response(&frame).unwrap().is_some());
+        let header = (MAX_REPLY as u32 + 1).to_be_bytes();
+        assert!(matches!(decode_response(&header), Err(FrameError::TooLarge(n)) if n == MAX_REPLY + 1));
     }
 
     #[test]
@@ -911,7 +945,7 @@ mod tests {
 
     #[test]
     fn errors_name_no_content() {
-        assert_eq!(FrameError::TooLarge(5).to_string(), "frame of 5 bytes exceeds the 1048576 byte limit");
+        assert_eq!(FrameError::TooLarge(5).to_string(), "frame of 5 bytes exceeds the size limit");
     }
 
     fn p() -> Option<String> {
@@ -1318,6 +1352,9 @@ mod tests {
         let row: ItemSummary =
             serde_json::from_str(r#"{"id":"i","name":null,"user":null,"folder":null,"kind":null}"#).unwrap();
         assert_eq!(row.uris, None);
+        // What a row has not is left out, which an older build reads as `None` too.
+        assert_eq!(serde_json::to_string(&row).unwrap(), r#"{"id":"i"}"#);
+        assert_eq!(serde_json::from_str::<ItemSummary>(r#"{"id":"i"}"#).unwrap(), row);
     }
 
     #[test]

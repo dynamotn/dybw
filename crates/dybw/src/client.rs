@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use dybw_proto::{FrameError, MAX_FRAME, Op, Reply, Request, decode_response, encode};
+use dybw_proto::{FrameError, MAX_REPLY, Op, Reply, Request, decode_response, encode};
 use zeroize::Zeroizing;
 
 /// How long a started agent has to bind its socket.
@@ -188,7 +188,7 @@ fn read_reply(stream: &mut UnixStream) -> Result<Reply, Error> {
     let mut header = [0u8; 4];
     stream.read_exact(&mut header).map_err(gone)?;
     let len = u32::from_be_bytes(header) as usize;
-    if len > MAX_FRAME {
+    if len > MAX_REPLY {
         return Err(FrameError::TooLarge(len).into());
     }
     let mut frame = Zeroizing::new(vec![0u8; 4 + len]);

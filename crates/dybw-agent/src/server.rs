@@ -169,26 +169,25 @@ fn reply_frame(reply: Reply) -> Zeroizing<Vec<u8>> {
 }
 
 /// The request on `stream`, or `None` on timeout, EOF, a read error, or a frame `decode_request` refuses.
-/// The buffer is allocated once at its largest, so no unwiped copy is left behind, and wiped on drop.
 async fn read_request(stream: &mut UnixStream, limit: Duration) -> Option<Request> {
-    let read = async {
-        let mut buf = Zeroizing::new(Vec::with_capacity(4 + MAX_FRAME));
-        loop {
-            match decode_request(&buf) {
-                Ok(Some((request, _))) => return Some(request),
-                Ok(None) => {}
-                Err(e) => {
-                    // The error names a position or a version, never frame text.
-                    tracing::warn!(%e, "refused a request frame");
-                    return None;
-                }
-            }
-            if stream.read_buf(&mut *buf).await.ok()? == 0 {
-                return None;
-            }
-        }
-    };
-    tokio::time::timeout(limit, read).await.ok().flatten()
+    let frame = tokio::time::timeout(limit, read_frame(stream)).await.ok().flatten()?;
+    // The error names a position or a version, never frame text.
+    let request = decode_request(&frame).inspect_err(|e| tracing::warn!(%e, "refused a request frame"));
+    request.ok().flatten().map(|(request, _)| request)
+}
+
+/// One whole frame, or only its header when that asks for more than [`MAX_FRAME`], for `decode_request` to refuse.
+/// The buffer is allocated once at the frame's size, so no unwiped copy is left behind, and wiped on drop.
+async fn read_frame(stream: &mut UnixStream) -> Option<Zeroizing<Vec<u8>>> {
+    let mut header = [0; 4];
+    stream.read_exact(&mut header).await.ok()?;
+    let len = u32::from_be_bytes(header) as usize;
+    let len = if len > MAX_FRAME { 0 } else { len };
+    let mut frame = Zeroizing::new(vec![0; 4 + len]);
+    let (head, body) = frame.split_at_mut(4);
+    head.copy_from_slice(&header);
+    stream.read_exact(body).await.ok()?;
+    Some(frame)
 }
 
 #[cfg(test)]
@@ -282,6 +281,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_takes_a_buffer_of_its_own_size_and_an_oversize_one_none() {
+        let (mut client, mut server) = Tokio::pair().unwrap();
+        client.write_all(&status()).await.unwrap();
+        let got = read_frame(&mut server).await.unwrap();
+        assert_eq!((got.capacity(), &got[..]), (status().len(), &status()[..]));
+        let header = (MAX_FRAME as u32 + 1).to_be_bytes();
+        client.write_all(&header).await.unwrap();
+        assert_eq!(read_frame(&mut server).await.unwrap().capacity(), 4);
+        // The largest request is read whole.
+        let largest = [&(MAX_FRAME as u32).to_be_bytes()[..], &vec![b' '; MAX_FRAME][..]].concat();
+        let write = tokio::spawn(async move { client.write_all(&largest).await });
+        assert_eq!(read_frame(&mut server).await.unwrap().capacity(), 4 + MAX_FRAME);
+        write.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn a_silent_client_is_cut_off_after_the_read_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let (mut agent, _) = agent(dir.path());
@@ -293,7 +308,7 @@ mod tests {
 
     #[test]
     fn a_reply_too_large_for_a_frame_becomes_internal() {
-        let huge = Reply::Value { value: Secret::new("x".repeat(MAX_FRAME + 1)) };
+        let huge = Reply::Value { value: Secret::new("x".repeat(dybw_proto::MAX_REPLY + 1)) };
         let (r, _) = decode_response(&reply_frame(huge)).unwrap().unwrap();
         assert_eq!(r.reply, Reply::Error { error: AgentError::Internal });
         let (r, _) = decode_response(&reply_frame(Reply::Done)).unwrap().unwrap();

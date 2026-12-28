@@ -168,6 +168,35 @@ async fn list_shows_only_the_fields_asked_for_and_never_asks_or_opens() {
 }
 
 #[tokio::test]
+async fn a_list_of_ten_thousand_items_goes_over_the_socket_whole() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (_dir, agent, _host) = setup(|v| {
+        let c1 = cipher(v, "c1");
+        let many = (0..10_000).map(|i| {
+            let mut c = c1.clone();
+            c["id"] = json!(format!("{i:036}"));
+            c
+        });
+        v["ciphers"] = many.collect();
+    })
+    .await;
+    let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+    let served = tokio::spawn(crate::server::handle(agent.clone(), server));
+    let op = list_op(&[Field::Id, Field::Name, Field::User, Field::Folder, Field::Type, Field::Uri], None);
+    let request = dybw_proto::encode(&dybw_proto::Request::new(op)).unwrap();
+    client.write_all(&request).await.unwrap();
+    let mut out = Vec::new();
+    client.read_to_end(&mut out).await.unwrap();
+    served.await.unwrap();
+    assert!(out.len() > dybw_proto::MAX_FRAME, "{}", out.len());
+    let rows = items(dybw_proto::decode_response(&out).unwrap().unwrap().0.reply);
+    assert_eq!(rows.len(), 10_000);
+    let row = &rows[9_999];
+    assert_eq!((row.id.as_str(), row.name.as_deref()), (format!("{:036}", 9_999).as_str(), Some(MAIL)));
+    assert!(row.user.is_some() && row.folder.is_some() && row.uris.as_ref().is_some_and(|u| !u.is_empty()));
+}
+
+#[tokio::test]
 async fn search_matches_a_part_of_the_name_or_the_user_without_opening_anything() {
     let (_dir, agent, host) = setup(|_| {}).await;
     let ids = |rows: Vec<dybw_proto::ItemSummary>| {

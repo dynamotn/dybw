@@ -648,7 +648,7 @@ fn an_invalid_or_oversize_or_foreign_reply_is_refused_without_its_text() {
     let cases = [
         (body(b"{\"version\":1,\"reply\":{\"hunter2\":1}}"), "invalid reply"),
         (body(b"{\"version\":9,\"reply\":\"done\"}"), "not supported"),
-        ((dybw_proto::MAX_FRAME as u32 + 1).to_be_bytes().to_vec(), "exceeds"),
+        ((dybw_proto::MAX_REPLY as u32 + 1).to_be_bytes().to_vec(), "exceeds"),
     ];
     for (bytes, text) in cases {
         let f = fake(vec![Act::Raw(bytes)]);
@@ -657,6 +657,15 @@ fn an_invalid_or_oversize_or_foreign_reply_is_refused_without_its_text() {
         assert_eq!(code, 1);
         assert!(err.contains(text) && !err.contains("hunter2"), "{err}");
     }
+}
+
+#[test]
+fn a_reply_over_a_mebibyte_is_read() {
+    let rows: Vec<_> =
+        (0..10_000).map(|i| item(&format!("{i:036}"), &format!("item {i}"), Some("me@example.org"))).collect();
+    let ((code, out, err), _) = one(&["list"], Reply::Items { items: rows });
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(out.lines().count(), 10_000);
 }
 
 #[test]

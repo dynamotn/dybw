@@ -250,7 +250,7 @@ runs in the same process.
 |-------|------|
 | `dybw` | The client binary, and the rbw shim when invoked as `rbw` |
 | `dybw-agent` | The agent: caller identity, policy, audit, one worker per profile, the SSH agent |
-| `dybw-proto` | Versioned IPC types and framing (u32 big-endian length, at most 1 MiB) |
+| `dybw-proto` | Versioned IPC types and framing (u32 big-endian length, at most 1 MiB for a request, 32 MiB for a reply) |
 | `dybw-peer` | Platform layer: who is on the other end of a socket, the secret clipboard, the Keychain (the only crate with `unsafe`) |
 
 ## Security model
