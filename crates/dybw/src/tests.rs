@@ -773,14 +773,16 @@ fn a_lock_waits_out_the_full_queue_of_a_busy_agent() {
     let queued: Vec<_> = (0..1000).map_while(|_| UnixStream::connect(&sock).ok()).collect();
     assert!(queued.len() < 1000, "the queue is full: a connection is refused");
     let waiting = queued.len();
-    let agent = std::thread::spawn(move || {
+    let (tx, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(300));
         drop(queued);
         (0..waiting).for_each(|_| drop(listener.accept().unwrap()));
-        serve(listener, vec![Act::Reply(Reply::Done)]).join().unwrap()
+        tx.send(serve(listener, vec![Act::Reply(Reply::Done)]).join().unwrap())
     });
     assert_eq!(typed(&env_in(base.path(), None, None), &["dybw", "lock", "--all"]), (0, s("")));
-    assert_eq!(agent.join().unwrap(), [Op::Lock { target: Target::All }]);
+    let seen = seen.recv_timeout(Duration::from_secs(10));
+    assert_eq!(seen.unwrap(), [Op::Lock { target: Target::All }]);
 }
 
 #[test]

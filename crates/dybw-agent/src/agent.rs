@@ -1143,9 +1143,10 @@ mod tests {
         let ctx = Ctx { profile, paths, user, audit, clock: clock.clone() };
         let worker = Worker::spawn(host.clone(), ctx);
         host.answer(crate::host::fake::Answer::Text(crate::host::fake::PASSWORD));
+        // Expired from the start, so whenever the first periodic sync is due.
         let then = clock.mono();
-        assert_eq!(worker.call(Cmd::Unlock { caller: invoker() }, then).await, Reply::Done);
         clock.advance(Duration::from_millis(5), Duration::from_millis(5));
+        assert_eq!(worker.call(Cmd::Unlock { caller: invoker() }, then).await, Reply::Done);
         let syncs = || host.world().count("excludeDomains=true");
         let synced = syncs();
         assert!(synced > 0);
@@ -1168,6 +1169,8 @@ mod tests {
         let syncs = || host.world().count("excludeDomains=true");
         // From here on no message comes, and so no other check: only the periodic sync's.
         clock.advance(60 * MIN, Duration::from_secs(1));
+        // One that began before may still end.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let synced = syncs();
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert_eq!(syncs(), synced);
