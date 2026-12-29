@@ -1313,8 +1313,8 @@ mod tests {
         let (agent, clock, host) = agent_world(dir.path());
         install(&agent, &host, "work").await;
         install(&agent, &host, "home").await;
-        // A nap under the slack changes nothing, nor does setting the time, forward or back.
-        clock.advance(Duration::from_secs(80), Duration::from_secs(30));
+        // The longest nap let pass changes nothing, nor does setting the time, forward or back.
+        clock.advance(SLEEP_SLACK + Duration::from_secs(30), Duration::from_secs(30));
         agent.tick().await;
         clock.set_wall(clock.wall() + 600 * MIN);
         agent.tick().await;
