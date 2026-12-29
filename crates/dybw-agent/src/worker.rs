@@ -1348,6 +1348,10 @@ async fn sync<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, wait: bool) -> Repl
             return error(e);
         }
     };
+    // The machine may have slept during the fetch.
+    if let Err(e) = with_vault(shared, ctx, |_| Ok(())) {
+        return error(e);
+    }
     install(shared, ctx, sync).await;
     Reply::Done
 }

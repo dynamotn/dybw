@@ -435,6 +435,27 @@ async fn lock_cancels_a_sync_in_flight() {
 }
 
 #[tokio::test]
+async fn a_sync_the_machine_slept_through_installs_nothing_and_says_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, clock, host) = agent_world(dir.path());
+    unlock(&agent, &host, "work").await;
+    let copy = std::fs::read(cache(dir.path(), "work")).unwrap();
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    host.world().sync_marker = 7;
+    host.world().sync_held = Some(release.clone());
+    let pending = tokio::spawn({
+        let agent = agent.clone();
+        async move { run(&agent, sync_op("work")).await }
+    });
+    until(|| host.world().sync_held.is_none()).await;
+    clock.advance(Duration::from_secs(3600), Duration::from_secs(1));
+    release.notify_one();
+    assert_eq!(pending.await.unwrap(), err(AgentError::Locked));
+    assert_eq!(std::fs::read(cache(dir.path(), "work")).unwrap(), copy, "the offline copy is the old one");
+    assert!(!status(&agent, "work").await.1);
+}
+
+#[tokio::test]
 async fn a_broken_device_file_or_key_file_is_an_internal_error_not_a_crash() {
     let dir = tempfile::tempdir().unwrap();
     let (agent, _, host) = agent_world(dir.path());
