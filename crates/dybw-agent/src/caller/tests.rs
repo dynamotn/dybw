@@ -560,7 +560,9 @@ fn an_invoker_whose_file_cannot_be_read_in_time_is_unknown_and_an_ai_agent_is_st
     let mut resolver = Resolver::new(Arc::new(Hangs(t.fake.clone())), Harnesses::default());
     resolver.patience = Duration::from_millis(100);
     let caller = || resolver.resolve(t.fake.peer_of(std::io::stdin().as_fd()).unwrap()).caller;
+    let begun = std::time::Instant::now();
     assert!(unknown(&caller()).contains("took too long"));
+    assert!(begun.elapsed() < Duration::from_secs(5), "given up on after the patience: {:?}", begun.elapsed());
     // The threads that hang are counted, and no more than so many are ever started.
     let _hanging = vec![resolver.readers.clone(); MAX_READERS];
     assert!(unknown(&caller()).contains("too many"));
