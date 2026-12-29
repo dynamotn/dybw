@@ -164,11 +164,13 @@ async fn unlock<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, agent: &Caller, t
                 let promoted = std::fs::rename(path(ctx, PENDING), path(ctx, LOGIN)).is_ok();
                 tracing::info!(profile = %ctx.profile.name, promoted, "the login protector of the new password is in use");
             }
-            opened(shared, session);
+            let reply = opened(shared, ctx, session);
+            let done = reply == Reply::Done;
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            shared.state.borrow_mut().handover = Some(now.as_secs());
-            audit_as(ctx, agent, LOGIN, "unlock-login", Verdict::Confirmed);
-            Reply::Done
+            let st = &mut *shared.state.borrow_mut();
+            st.handover = done.then_some(now.as_secs()).or(st.handover);
+            audit_as(ctx, agent, LOGIN, "unlock-login", if done { Verdict::Confirmed } else { Verdict::Failed });
+            reply
         }
         Err(e) => {
             tracing::warn!(profile = %ctx.profile.name, "the login protector's key was refused: {e}");

@@ -193,6 +193,7 @@ mod tests {
             paths,
             user,
             audit: std::sync::Arc::new(crate::policy::NoAudit),
+            clock: std::sync::Arc::new(crate::agent::SystemClock),
         });
         let status = worker.call(crate::worker::Cmd::Status, std::time::Instant::now()).await;
         assert!(matches!(status, Reply::Status { .. }));

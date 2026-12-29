@@ -11,7 +11,7 @@ use dybw_peer::keychain::Keychain;
 use dybw_proto::{AgentError, Reply};
 
 use super::pin::the_agent;
-use super::{Shared, error, internal};
+use super::{Shared, error, internal, wake_check};
 use crate::caller::Caller;
 use crate::host::Host;
 use crate::keychain::{self, Listing, Report};
@@ -67,6 +67,8 @@ pub(super) async fn mirror<H: Host>(shared: &Shared, host: &H, ctx: &Ctx) -> Rep
             return Reply::Done;
         }
     }
+    // This run may have waited its turn since before the machine slept.
+    wake_check(shared, ctx);
     let plan = shared.state.borrow_mut().slot.as_mut().map(|s| keychain::plan(&mut s.vault, &ctx.profile.name));
     run(shared, host, ctx, the_agent(), keychain::job(plan, switch, uid)).await;
     Reply::Done
@@ -182,7 +184,9 @@ mod tests {
         let profile = crate::paths::test_profile("p");
         let paths = crate::paths::ProfilePaths::with(dir.path(), &profile);
         let user = dybw_native::fsutil::User { uid: rustix::process::geteuid().as_raw(), groups: None };
-        let ctx = Ctx { profile, paths, user, audit: std::sync::Arc::new(crate::policy::NoAudit) };
+        let (audit, clock) =
+            (std::sync::Arc::new(crate::policy::NoAudit), std::sync::Arc::new(crate::agent::SystemClock));
+        let ctx = Ctx { profile, paths, user, audit, clock };
         keychain::set_switch(&ctx.paths.keychain, true).unwrap();
         let host = FakeHost::new();
         let fake = host.world().keychain.clone();

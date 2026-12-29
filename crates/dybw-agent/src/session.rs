@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
+use crate::agent::Clock;
 use crate::config::{Auth, Profile};
 use crate::credentials::Credentials;
 use crate::device::device_id_for;
@@ -43,6 +44,8 @@ pub struct Ctx {
     pub user: User,
     /// Where policy decisions are recorded.
     pub audit: std::sync::Arc<dyn Audit>,
+    /// The agent's clocks, by which the worker tells that the machine slept.
+    pub clock: std::sync::Arc<dyn Clock>,
 }
 
 impl Ctx {
@@ -560,6 +563,7 @@ mod tests {
             paths,
             user: User { uid: rustix::process::geteuid().as_raw(), groups: None },
             audit: std::sync::Arc::new(crate::policy::NoAudit),
+            clock: std::sync::Arc::new(crate::agent::SystemClock),
         }
     }
 

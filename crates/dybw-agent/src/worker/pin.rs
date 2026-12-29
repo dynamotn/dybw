@@ -258,9 +258,10 @@ async fn enrol<H: Host>(
         return Err((AgentError::Denied, Verdict::Denied));
     }
     let (device, machine) = binding(host, ctx).ok_or(failed(AgentError::Internal))?;
-    let user =
-        with_vault(shared, |v| SymmetricKey::from_bytes(&v.keys.user().to_bytes()).map_err(|_| AgentError::Internal))
-            .map_err(failed)?;
+    let user = with_vault(shared, ctx, |v| {
+        SymmetricKey::from_bytes(&v.keys.user().to_bytes()).map_err(|_| AgentError::Internal)
+    })
+    .map_err(failed)?;
     let bound = (device.as_str(), machine.as_str());
     let Some(secret) = secret else {
         // One write of the protector's file at a time, as for `login`.
@@ -378,8 +379,9 @@ pub(super) async fn after_sync(shared: &Shared, ctx: &Ctx, sync: &serde_json::Va
     if shared.state.borrow().pin.is_none() && !login::enrolled(ctx) && !biometric::enrolled(ctx) {
         return;
     }
-    let user =
-        with_vault(shared, |v| SymmetricKey::from_bytes(&v.keys.user().to_bytes()).map_err(|_| AgentError::Internal));
+    let user = with_vault(shared, ctx, |v| {
+        SymmetricKey::from_bytes(&v.keys.user().to_bytes()).map_err(|_| AgentError::Internal)
+    });
     let Ok(user) = user else { return };
     if !session::key_still_opens(ctx, &user, sync).await {
         drop_all(shared, ctx, &the_agent(), "the user key no longer opens the account (rotated)");

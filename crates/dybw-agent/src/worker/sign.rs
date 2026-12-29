@@ -4,7 +4,7 @@
 
 use dybw_proto::{AgentError, Reply};
 
-use super::{MAX_HELD, Shared, error, quoted, unlock as unlock_profile};
+use super::{MAX_HELD, Shared, error, quoted, unlock as unlock_profile, with_vault};
 use crate::caller::Caller;
 use crate::host::Host;
 use crate::policy::{self, Access, AuditEvent, Decision, Store, Verdict};
@@ -45,7 +45,7 @@ pub(super) async fn confirm<H: Host>(
 ) -> Reply {
     // A profile locked since the key was found asks nothing, and no "always" given to it may outlive the lock. The
     // SSH agent audits this refusal.
-    let locked = || shared.state.borrow().slot.is_none();
+    let locked = || with_vault(shared, ctx, |_| Ok(())).is_err();
     if locked() {
         return error(AgentError::Locked);
     }

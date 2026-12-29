@@ -290,11 +290,12 @@ fn body(
 /// Make the folder `name` (encrypted under the user key) on the server: its id.
 async fn new_folder<H: Http>(
     shared: &Shared,
+    ctx: &Ctx,
     api: &mut Client<H, SystemClock>,
     name: &str,
 ) -> Result<String, AgentError> {
     let encrypted =
-        with_vault(shared, |v| v.keys.user().encrypt_str(name, &OsRandom).ok().ok_or(AgentError::Internal))?;
+        with_vault(shared, ctx, |v| v.keys.user().encrypt_str(name, &OsRandom).ok().ok_or(AgentError::Internal))?;
     let made = api.create_folder(&encrypted).await.map_err(|e| session::map_api(&e))?;
     made.get("id").and_then(Value::as_str).map(str::to_owned).ok_or(AgentError::Server)
 }
@@ -324,15 +325,15 @@ async fn send<H: Host>(
     let now_ms = i64::try_from(now.as_millis()).unwrap_or(i64::MAX);
     let sent = |e: ApiError| if e.is_out_of_date() { AgentError::OutOfDate } else { session::map_api(&e) };
     // A folder that did not exist at the plan may have been made meanwhile (it is on the fresh copy); else make it.
-    let found = |name: &str| with_vault(shared, |v| read::folder_id(v, name)).ok();
+    let found = |name: &str| with_vault(shared, ctx, |v| read::folder_id(v, name)).ok();
     let folder_id = match &planned.folder {
         None => None,
         Some(Ok(id)) => Some(id.clone()),
         Some(Err(name)) => {
-            Some(if let Some(id) = found(name) { id } else { new_folder(shared, &mut api, name).await? })
+            Some(if let Some(id) = found(name) { id } else { new_folder(shared, ctx, &mut api, name).await? })
         }
     };
-    let body = with_vault(shared, |v| body(v, write, planned, folder_id, values, now_ms))?;
+    let body = with_vault(shared, ctx, |v| body(v, write, planned, folder_id, values, now_ms))?;
     let id = match body {
         Body::Create(b) => {
             api.create_cipher(b).await.map_err(sent)?.get("id").and_then(Value::as_str).map(str::to_owned)
@@ -368,7 +369,7 @@ pub(super) async fn write<H: Host>(
         audit(ctx, caller, op, None, Verdict::Denied);
         return error(AgentError::Denied);
     }
-    let planned = match with_vault(shared, |v| plan(v, &write)) {
+    let planned = match with_vault(shared, ctx, |v| plan(v, &write)) {
         Ok(planned) => planned,
         Err(e) => return error(e),
     };
@@ -405,7 +406,7 @@ pub(super) async fn write<H: Host>(
         return end(Verdict::Denied, AgentError::Denied);
     }
     if let Some(found) = &planned.found
-        && let Err(e) = with_vault(shared, |v| same_item(ctx, v, found))
+        && let Err(e) = with_vault(shared, ctx, |v| same_item(ctx, v, found))
     {
         return end(Verdict::Denied, e);
     }

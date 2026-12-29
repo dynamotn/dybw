@@ -15,7 +15,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use dybw_core::profile::UnlockedVault;
 use dybw_core::totp::TotpKey;
@@ -24,6 +24,7 @@ use dybw_proto::{AgentError, Field, PolicyAction, PolicyEntry, PolicyRule, Profi
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
+use crate::agent::slept;
 use crate::caller::{Caller, Scope, hash_of, interpreter, launcher};
 use crate::host::Host;
 use crate::policy::{self, Access, AuditEvent, Decision, Store, Verdict};
@@ -273,6 +274,8 @@ struct State {
     last_used: Option<Instant>,
     /// The latest agent time any message carried: "now" for work that finishes later.
     seen: Option<Instant>,
+    /// Wall and monotonic time when this worker last looked ([`wake_check`]).
+    looked: Option<(SystemTime, Instant)>,
     next_id: u64,
     /// The long commands running now, cancelled by a lock.
     inflight: HashMap<u64, AbortHandle>,
@@ -389,8 +392,10 @@ fn run<H: Host>(host: H, ctx: Ctx, mut rx: mpsc::UnboundedReceiver<Msg>) {
                     }
                 }
                 _ = tick.tick() => {
-                    // No message: an idle profile is locked, not synced (and mirrored) once more.
-                    idle_check(&shared, &ctx, Instant::now());
+                    // No message: an idle profile, or one the machine slept with, is locked, not synced (and
+                    // mirrored) once more.
+                    wake_check(&shared, &ctx);
+                    idle_check(&shared, &ctx, ctx.clock.mono());
                     if periodic_due(&shared, period) {
                         spawn(&shared, &host, &ctx, Long::Sync, None);
                     }
@@ -408,8 +413,9 @@ fn periodic_due(shared: &Shared, period: Duration) -> bool {
 
 /// Handle one message; true when the worker must end.
 fn on_msg<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, Msg { cmd, now, reply }: Msg) -> bool {
-    // First, whatever the command: past the idle timeout nothing is answered from the open vault, and this very
-    // message is no use of it.
+    // First, whatever the command: after a sleep or past the idle timeout nothing is answered from the open vault, and
+    // this very message is no use of it.
+    wake_check(shared, ctx);
     idle_check(shared, ctx, now);
     {
         let mut st = shared.state.borrow_mut();
@@ -437,21 +443,21 @@ fn on_msg<H: Host>(shared: &Rc<Shared>, host: &Rc<H>, ctx: &Rc<Ctx>, Msg { cmd, 
         }
         Cmd::List { fields, folder } => {
             let list = |v: &UnlockedVault| Ok(read::list(v, &fields, folder.as_deref(), None));
-            return quick(reply, with_vault(shared, list).unwrap_or_else(error));
+            return quick(reply, with_vault(shared, ctx, list).unwrap_or_else(error));
         }
         Cmd::Search { term, folder, fields } => {
             let search = |v: &UnlockedVault| Ok(read::list(v, &fields, folder.as_deref(), Some(&term)));
-            return quick(reply, with_vault(shared, search).unwrap_or_else(error));
+            return quick(reply, with_vault(shared, ctx, search).unwrap_or_else(error));
         }
         Cmd::SshKeys(out) => {
-            if let Ok(keys) = with_vault(shared, |v| Ok(ssh::keys(&v.sync, v.keys.user()))) {
+            if let Ok(keys) = with_vault(shared, ctx, |v| Ok(ssh::keys(&v.sync, v.keys.user()))) {
                 let _ = out.send(keys);
             }
             return quick(reply, Reply::Done);
         }
         Cmd::SshSign { id, blob, data, flags, out } => {
             let sign = |v: &UnlockedVault| Ok(ssh::sign(&v.sync, v.keys.user(), &id, &blob, &data, flags));
-            if let Ok(signed) = with_vault(shared, sign) {
+            if let Ok(signed) = with_vault(shared, ctx, sign) {
                 let _ = out.send(signed);
             }
             return quick(reply, Reply::Done);
@@ -524,6 +530,19 @@ fn status(shared: &Shared, ctx: &Ctx) -> Reply {
             protectors: pin::infos(shared, ctx, true).into_iter().map(|p| p.name).collect(),
             login_handover: shared.state.borrow().handover,
         }],
+    }
+}
+
+/// Lock when the machine slept since this worker last looked ([`slept`]). The agent checks that before each request and
+/// on its tick; but work that began before the sleep (a question left open, a fetch, a queued mirror run) goes on right
+/// after the wake, ahead of both. So the worker looks too: before each message, and again each time it reaches for the
+/// open vault ([`with_vault`]) or is about to hold a new one.
+fn wake_check(shared: &Shared, ctx: &Ctx) {
+    let now = (ctx.clock.wall(), ctx.clock.mono());
+    let last = shared.state.borrow_mut().looked.replace(now);
+    if last.is_some_and(|last| slept(last, now)) {
+        lock(shared);
+        tracing::info!(profile = %ctx.profile.name, "locked after a suspend");
     }
 }
 
@@ -631,8 +650,13 @@ async fn run_long<H: Host>(shared: Rc<Shared>, host: Rc<H>, ctx: Rc<Ctx>, long: 
     }
 }
 
-/// Run `f` on the unlocked vault; `Locked` when there is none.
-fn with_vault<T>(shared: &Shared, f: impl FnOnce(&UnlockedVault) -> Result<T, AgentError>) -> Result<T, AgentError> {
+/// Run `f` on the unlocked vault; `Locked` when there is none, or the machine slept since the last look.
+fn with_vault<T>(
+    shared: &Shared,
+    ctx: &Ctx,
+    f: impl FnOnce(&UnlockedVault) -> Result<T, AgentError>,
+) -> Result<T, AgentError> {
+    wake_check(shared, ctx);
     let st = shared.state.borrow();
     f(&st.slot.as_ref().ok_or(AgentError::Locked)?.vault)
 }
@@ -937,7 +961,7 @@ async fn get<H: Host>(
     find: Lookup,
     read: Read,
 ) -> Reply {
-    let found = match with_vault(shared, |v| read::find(v, &find)) {
+    let found = match with_vault(shared, ctx, |v| read::find(v, &find)) {
         Ok(found) => found,
         Err(e) => return error(e),
     };
@@ -973,17 +997,19 @@ async fn get<H: Host>(
     let rbw = matches!(read, Read::Rbw { .. });
     if found.hidden
         && let Some(Select::Field(name)) = read.select()
-        && with_vault(shared, |v| same_item(ctx, v, &found).and_then(|()| read::hidden_field(v, &found.id, name, rbw)))
-            .unwrap_or(true)
+        && with_vault(shared, ctx, |v| {
+            same_item(ctx, v, &found).and_then(|()| read::hidden_field(v, &found.id, name, rbw))
+        })
+        .unwrap_or(true)
     {
         tracing::warn!(profile = %ctx.profile.name, id = %found.id, "denied: the organization hides this field");
         audit(ctx, caller, op_of(&read), Some(&found.id), Verdict::Denied);
         return error(AgentError::Denied);
     }
     if let Read::Code { next, now } = read {
-        let key = with_vault(shared, |v| same_item(ctx, v, &found).and_then(|()| read::totp(v, &found.id)));
+        let key = with_vault(shared, ctx, |v| same_item(ctx, v, &found).and_then(|()| read::totp(v, &found.id)));
         return match key {
-            Ok(key) => code(&key, &now, next).await,
+            Ok(key) => code(shared, ctx, &key, &now, next).await,
             Err(e) => error(e),
         };
     }
@@ -998,7 +1024,7 @@ async fn get<H: Host>(
             _ => read::history(v, &found.id),
         }
     };
-    let reply = with_vault(shared, open).unwrap_or_else(error);
+    let reply = with_vault(shared, ctx, open).unwrap_or_else(error);
     if names && matches!(reply, Reply::FieldNames { .. }) {
         audit(ctx, caller, op_of(&read), Some(&found.id), Verdict::Listed);
     }
@@ -1027,12 +1053,16 @@ fn same_item(ctx: &Ctx, v: &UnlockedVault, found: &Found) -> Result<(), AgentErr
 /// The code at the agent's wall time now (after any wait on the user); with `next`, when fewer than [`NEXT_UNDER`]
 /// seconds of it are left, the next one once its
 /// period has started (a lock meanwhile cancels the wait).
-async fn code(key: &TotpKey, now: &Now, next: bool) -> Reply {
+async fn code(shared: &Shared, ctx: &Ctx, key: &TotpKey, now: &Now, next: bool) -> Reply {
     let at = now.0.wall().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let mut code = key.generate(at.as_secs());
     if next && code.seconds_remaining() < NEXT_UNDER {
         let start = at.as_secs() + code.seconds_remaining();
         tokio::time::sleep(Duration::from_secs(start).saturating_sub(at)).await;
+        // The key was taken before the wait.
+        if let Err(e) = with_vault(shared, ctx, |_| Ok(())) {
+            return error(e);
+        }
         code = key.generate(start);
     }
     Reply::Code { code: Secret::new(code.code().to_owned()), seconds_left: code.seconds_remaining() }
@@ -1261,10 +1291,7 @@ async fn open<H: Host>(
         None => session::unlock(host, ctx, why).await,
     };
     let reply = match result {
-        Ok(session) => {
-            opened(shared, session);
-            Reply::Done
-        }
+        Ok(session) => opened(shared, ctx, session),
         Err(e) => error(e),
     };
     (reply, typed)
@@ -1281,8 +1308,13 @@ async fn local<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, caller: &Caller, w
     }
 }
 
-/// Hold an unlocked session: the SSH refusals of the locked time are forgotten.
-fn opened(shared: &Shared, session: Session) {
+/// Hold an unlocked session: the SSH refusals of the locked time are forgotten. One that began before the machine slept
+/// is dropped, `Locked`: the next look would lock it, after its caller was told it is open.
+fn opened(shared: &Shared, ctx: &Ctx, session: Session) -> Reply {
+    let last = shared.state.borrow().looked;
+    if last.is_some_and(|last| slept(last, (ctx.clock.wall(), ctx.clock.mono()))) {
+        return error(AgentError::Locked);
+    }
     let mut st = shared.state.borrow_mut();
     st.ssh_declined.clear();
     st.ssh_noes.clear();
@@ -1290,6 +1322,7 @@ fn opened(shared: &Shared, session: Session) {
     st.last_used = st.seen;
     st.slot = Some(session);
     st.mirror_due = true;
+    Reply::Done
 }
 
 /// Fetch `/sync`, keep it as the offline copy and show it to the vault. `wait` is false for the periodic sync, which

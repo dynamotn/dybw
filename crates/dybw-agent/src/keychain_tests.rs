@@ -643,6 +643,28 @@ async fn turning_the_mirror_on_for_an_expired_profile_copies_nothing() {
 }
 
 #[tokio::test]
+async fn a_mirror_run_queued_before_the_machine_slept_copies_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(dir.path());
+    serve(&rig, &[marked("k1", "svc", &[])]);
+    unlock(&rig.agent, &rig.host, "work").await;
+    let (worker, now) = (rig.agent.running("work").unwrap(), rig.agent.clock.mono());
+    // The worker takes the three commands in one go: the run the second asks for waits behind the third.
+    let ((go, first), (wake, second)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    let _first = worker.post(Cmd::Block(first), now);
+    let enabled = worker.post(Cmd::KeychainEnable { caller: invoker() }, now);
+    let _second = worker.post(Cmd::Block(second), now);
+    go.send(()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    rig.clock.advance(std::time::Duration::from_secs(3600), std::time::Duration::from_secs(1));
+    wake.send(()).unwrap();
+    assert_eq!(enabled.await.unwrap(), Reply::Done);
+    // Nothing that would look at the clocks before the run has ended.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(stored(&rig, "k1"), None);
+}
+
+#[tokio::test]
 async fn a_lock_does_not_cancel_a_disable() {
     let ciphers = [marked("c1", "svc.one", &[])];
     let (dir, rig) = mirrored(&ciphers).await;

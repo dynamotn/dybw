@@ -1374,6 +1374,34 @@ async fn no_always_outlives_a_profile_wiped_while_it_was_asked() {
     assert_eq!(confirmed(&w.rig).len(), 2, "asked again");
 }
 
+/// A question answered after the machine slept signs nothing, though no tick or request locked the profile yet; nor is
+/// one that slept between the yes and the signature.
+#[tokio::test]
+async fn nothing_is_signed_after_the_machine_slept() {
+    let hour = Duration::from_secs(3600);
+    let w = world(vec![]).await;
+    let ssh = confirming(&w, &["work"]);
+    w.rig.host.world().confirms.push_back(Answer::HeldAlways);
+    let release = w.rig.host.world().release.clone();
+    let asleep = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        w.rig.clock.advance(hour, Duration::from_secs(1));
+        release.notify_one();
+    };
+    let (who, conn) = (on_peer(ssh_client(500)), Conn::default());
+    let (ok, ()) = tokio::join!(signed(&ssh, &who, &conn, &w.alpha, b"x"), asleep);
+    assert!(!ok);
+    assert_eq!(verdicts(&w.rig), [Verdict::Failed]);
+
+    crate::agent::testing::unlock(&w.rig.agent, &w.rig.host, "work").await;
+    let (_, key) = ssh.find(&blob(&w.alpha)).await.unwrap();
+    w.rig.clock.advance(hour, Duration::from_secs(1));
+    let (out, signed) = oneshot::channel();
+    let cmd = Cmd::SshSign { id: key.id, blob: key.blob, data: b"x".to_vec(), flags: 0, out };
+    w.rig.agent.running("work").unwrap().call(cmd, w.rig.agent.clock.mono()).await;
+    assert!(signed.await.is_err(), "the profile locked");
+}
+
 /// A lock while the question is open aborts it; the refusal is audited.
 #[tokio::test]
 async fn a_question_cut_short_by_a_lock_is_audited() {

@@ -534,6 +534,55 @@ async fn the_check_after_the_answer_decrypts_one_summary_not_the_vault() {
     }
 }
 
+/// The machine sleeps for an hour: wall time goes on, monotonic time barely does.
+fn sleep(rig: &Rig) {
+    rig.clock.advance(Duration::from_secs(3600), Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn a_question_answered_after_the_machine_slept_gives_nothing() {
+    let full = get_op("x1", Select::Full);
+    for op in [get_op("x1", Select::Password), full, history_op("x1"), code_op("c1", false), remove_op("x1")] {
+        let (_dir, rig) = setup(|_| {}).await;
+        rig.host.world().confirms.push_back(Answer::Held);
+        let (agent, asked) = (rig.agent.clone(), op.clone());
+        let pending = tokio::spawn(async move { agent.dispatch(asked).await });
+        until(|| rig.host.world().confirmed.len() == 1).await;
+        // Awake again, and no tick or other request came yet.
+        sleep(&rig);
+        rig.host.world().release.notify_one();
+        assert_eq!(pending.await.unwrap(), err(AgentError::Locked), "{op:?}");
+        assert_eq!((rig.agent.opens("work").await, writes(&rig)), (0, 0), "{op:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_edit_whose_new_value_is_typed_after_the_machine_slept_sends_nothing() {
+    let (_dir, rig) = setup(|_| {}).await;
+    rig.host.allow();
+    rig.host.answer(Answer::HeldText("new-pass"));
+    let (agent, before) = (rig.agent.clone(), rig.host.world().asked.len());
+    let pending = tokio::spawn(async move { agent.dispatch(edit_op("x1", &[Part::Password])).await });
+    until(|| rig.host.world().asked.len() == before + 1).await;
+    sleep(&rig);
+    rig.host.world().release.notify_one();
+    assert_eq!(pending.await.unwrap(), err(AgentError::Locked));
+    assert_eq!(writes(&rig), 0);
+}
+
+#[tokio::test]
+async fn a_next_code_is_not_made_after_the_machine_slept_in_the_wait_for_it() {
+    let (_dir, rig) = setup(|_| {}).await;
+    rig.clock.set_wall(at(PERIOD_START + 28));
+    rig.host.allow();
+    let agent = rig.agent.clone();
+    let pending = tokio::spawn(async move { agent.dispatch(code_op("c1", true)).await });
+    until(|| rig.audit.events().iter().any(|e| e.op == "code")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sleep(&rig);
+    assert_eq!(pending.await.unwrap(), err(AgentError::Locked));
+}
+
 #[tokio::test]
 async fn an_item_renamed_moved_trashed_deleted_or_broken_while_the_user_was_asked_is_not_read() {
     let changes: [fn(&mut Vec<Value>); 6] = [

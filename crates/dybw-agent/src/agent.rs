@@ -47,6 +47,12 @@ pub trait Clock: Send + Sync {
     fn mono(&self) -> Instant;
 }
 
+/// Whether the machine slept between two looks at the wall and monotonic clocks: the first ran ahead of the second.
+pub(crate) fn slept(last: (SystemTime, Instant), now: (SystemTime, Instant)) -> bool {
+    let wall = now.0.duration_since(last.0).unwrap_or_default();
+    wall.saturating_sub(now.1.saturating_duration_since(last.1)) > SLEEP_SLACK
+}
+
 /// The kind of an op for the log: never its contents.
 fn kind(op: &Op) -> &'static str {
     match op {
@@ -230,6 +236,7 @@ impl Agent {
             paths,
             user: self.user.clone(),
             audit: self.audit.clone(),
+            clock: self.clock.clone(),
         }));
         workers.insert(profile.name.clone(), w.clone());
         Some(w)
@@ -643,11 +650,8 @@ impl Agent {
     /// and before every request. The idle timeout is the worker's own check, before each command.
     pub(crate) async fn guard(&self) {
         let mut last = self.last_tick.lock().await;
-        let (wall, mono) = (self.clock.wall(), self.clock.mono());
-        let (last_wall, last_mono) = std::mem::replace(&mut *last, (wall, mono));
-        let wall_step = wall.duration_since(last_wall).unwrap_or_default();
-        let mono_step = mono.saturating_duration_since(last_mono);
-        if wall_step.saturating_sub(mono_step) > SLEEP_SLACK {
+        let now = (self.clock.wall(), self.clock.mono());
+        if slept(std::mem::replace(&mut *last, now), now) {
             tracing::info!("suspend detected, locking every profile");
             #[cfg(test)]
             if let Some((reached, release)) = &self.lock_gate {
@@ -1125,16 +1129,18 @@ mod tests {
     #[tokio::test]
     async fn an_expired_profile_is_locked_not_synced_when_its_periodic_sync_is_due() {
         let dir = tempfile::tempdir().unwrap();
-        let (agent, _, host) = agent_world(dir.path());
+        let (agent, clock, host) = agent_world(dir.path());
         seed_credentials(&agent, "fast");
         let mut profile = agent.config.profile(Some("fast")).unwrap(); // synced every second
         profile.lock_timeout = Duration::from_millis(1);
         let paths = ProfilePaths::with(&agent.home, &profile);
-        let ctx = Ctx { profile, paths, user: agent.user.clone(), audit: agent.audit.clone() };
+        let (user, audit) = (agent.user.clone(), agent.audit.clone());
+        let ctx = Ctx { profile, paths, user, audit, clock: clock.clone() };
         let worker = Worker::spawn(host.clone(), ctx);
         host.answer(crate::host::fake::Answer::Text(crate::host::fake::PASSWORD));
-        let then = Instant::now();
+        let then = clock.mono();
         assert_eq!(worker.call(Cmd::Unlock { caller: invoker() }, then).await, Reply::Done);
+        clock.advance(Duration::from_millis(5), Duration::from_millis(5));
         let syncs = || host.world().count("excludeDomains=true");
         let synced = syncs();
         assert!(synced > 0);
@@ -1147,6 +1153,39 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), locked).await.unwrap();
         assert_eq!(syncs(), synced);
         worker.stop(then).await;
+    }
+
+    #[tokio::test]
+    async fn a_profile_the_machine_slept_with_is_locked_not_synced_when_its_periodic_sync_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, clock, host) = agent_world(dir.path());
+        install(&agent, &host, "fast").await; // synced every second, never idle
+        let syncs = || host.world().count("excludeDomains=true");
+        // From here on no message comes, and so no other check: only the periodic sync's.
+        clock.advance(60 * MIN, Duration::from_secs(1));
+        let synced = syncs();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(syncs(), synced);
+    }
+
+    #[tokio::test]
+    async fn an_unlock_answered_after_the_machine_slept_is_not_said_to_be_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, clock, host) = agent_world(dir.path());
+        seed_credentials(&agent, "work");
+        host.answer(crate::host::fake::Answer::HeldText(crate::host::fake::PASSWORD));
+        let pending = tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.dispatch(Op::Unlock { profile: Some("work".into()) }).await }
+        });
+        crate::read_tests::until(|| host.world().asked.len() == 1).await;
+        clock.advance(60 * MIN, Duration::from_secs(1));
+        host.world().release.notify_one();
+        assert_eq!(pending.await.unwrap(), Reply::Error { error: AgentError::Locked });
+        assert!(!unlocked(&agent, "work").await);
+        // Asked again, it opens and stays open.
+        install(&agent, &host, "work").await;
+        assert!(unlocked(&agent, "work").await);
     }
 
     #[tokio::test]
