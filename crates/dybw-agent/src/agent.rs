@@ -1367,9 +1367,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clocks_that_cannot_be_read_are_logged_once_not_at_every_look() {
+    async fn clocks_that_cannot_be_read_are_logged_once_and_lock_at_every_look() {
         let dir = tempfile::tempdir().unwrap();
-        let (agent, clock) = testing::agent(dir.path());
+        let (mut agent, clock) = testing::agent(dir.path());
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        Arc::get_mut(&mut agent).unwrap().lock_gate = Some((reached.clone(), release.clone()));
         let _log = testing::log_to(dir.path());
         let logged = || {
             let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
@@ -1378,10 +1380,13 @@ mod tests {
         let read = clock.asleep();
         clock.set_asleep(None);
         for _ in 0..3 {
+            release.notify_one();
             agent.tick().await;
+            tokio::time::timeout(Duration::from_secs(5), reached.notified()).await.unwrap();
         }
         assert_eq!(logged(), [1, 0, 1]);
         clock.set_asleep(read);
+        release.notify_one();
         for _ in 0..3 {
             agent.tick().await;
         }
