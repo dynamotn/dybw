@@ -753,6 +753,11 @@ pub(crate) mod testing {
 
     /// What this thread logs from now on goes to `<dir>/log`, until the guard is dropped.
     pub fn log_to(dir: &std::path::Path) -> tracing::subscriber::DefaultGuard {
+        // With only one subscriber alive, tracing asks the current thread whether a new log line is wanted: another test's
+        // thread that gets there first would switch it off for this one too.
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> =
+            std::sync::LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+        std::sync::LazyLock::force(&SECOND);
         let file = Arc::new(std::fs::File::create(dir.join("log")).unwrap());
         tracing::subscriber::set_default(tracing_subscriber::fmt().with_ansi(false).with_writer(file).finish())
     }

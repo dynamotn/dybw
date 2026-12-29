@@ -61,6 +61,7 @@ home. Otherwise the agent refuses it, and `dybw doctor` says why.
 
 For `lock_after_sleep_seconds`, `0` does not mean "off": it is an error, as is `1`. Short sleeps do not add up, except
 those between two looks of the agent at its clocks. It looks at every request, and about every 30 seconds while awake.
+Time asleep does not count towards `lock_timeout_minutes` either.
 
 The agent reads the file when it starts. After a change, run `dybw agent stop`; the next `dybw` starts it again.
 
