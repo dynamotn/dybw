@@ -348,6 +348,25 @@ async fn a_lock_while_the_sheet_is_open_leaves_the_profile_locked_and_keeps_it()
     assert!(file(&dir).exists() && !unlocked(&rig).await);
 }
 
+/// The audit says unlocked only when the profile is.
+#[tokio::test]
+async fn a_touch_given_after_the_machine_slept_is_not_logged_as_an_unlock() {
+    let (dir, rig) = enrolled().await;
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    rig.host.world().touch_held = Some(release.clone());
+    touch(&rig, &[Ok(())]);
+    let agent = rig.agent.clone();
+    let pending = tokio::spawn(async move { agent.dispatch(unlock_op()).await });
+    crate::read_tests::until(|| rig.host.world().reasons.len() == 1).await;
+    crate::write_tests::sleep(&rig);
+    release.notify_one();
+    assert_eq!(pending.await.unwrap(), err(AgentError::Locked));
+    assert_eq!(audited(&rig)[1..], [("unlock-biometric", Verdict::Failed)]);
+    assert_eq!(rig.audit.events().last().unwrap().channel, Some("touch-id"));
+    assert!(asked(&rig).is_empty(), "nothing else is asked");
+    assert!(file(&dir).exists() && !unlocked(&rig).await);
+}
+
 #[tokio::test]
 async fn an_ssh_unlock_names_its_client_on_the_sheet() {
     let (_dir, rig) = enrolled().await;

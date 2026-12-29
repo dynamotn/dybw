@@ -17,7 +17,7 @@ use dybw_native::ports::random::OsRandom;
 use dybw_proto::{AgentError, ProtectorInfo, Reply};
 use zeroize::Zeroizing;
 
-use super::{Recheck, Shared, biometric, error, login, open as open_profile, with_vault};
+use super::{Recheck, Shared, biometric, error, login, open as open_profile, opened, with_vault};
 use crate::caller::Caller;
 use crate::device::device_id_for;
 use crate::host::Host;
@@ -313,7 +313,7 @@ async fn master_password<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, kind: Pr
     Ok(session::key_id_of(ctx, &origin, account, password).await?.is_some_and(|id| id == unlocked))
 }
 
-/// Try the PIN, when there is one: `Some` session on success; `None` to go on to the master password (no PIN, a
+/// Try the PIN, when there is one: on success the reply of [`opened`]; `None` to go on to the master password (no PIN, a
 /// cancel, the attempts used up, or a blob dropped for another reason). The account is read once, online if the
 /// server answers, else from the offline copy, before the first question.
 pub(super) async fn unlock<H: Host>(
@@ -322,7 +322,7 @@ pub(super) async fn unlock<H: Host>(
     ctx: &Ctx,
     caller: &Caller,
     why: Option<&str>,
-) -> Option<Session> {
+) -> Option<Reply> {
     shared.state.borrow().pin.as_ref()?;
     let (device, machine) = binding(host, ctx)?;
     let account = session::account(host, ctx).await?;
@@ -349,8 +349,9 @@ pub(super) async fn unlock<H: Host>(
             Ok(user) => {
                 return match session::unlock_with_key(ctx, user, account).await {
                     Ok(session) => {
-                        audit(ctx, caller, "unlock-pin", Verdict::Confirmed);
-                        Some(session)
+                        let (reply, verdict) = opened(shared, ctx, session);
+                        audit(ctx, caller, "unlock-pin", verdict);
+                        Some(reply)
                     }
                     Err(e) => {
                         tracing::warn!(profile = %ctx.profile.name, "the PIN's key was refused: {e}");

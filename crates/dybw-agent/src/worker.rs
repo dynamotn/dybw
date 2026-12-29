@@ -1287,35 +1287,34 @@ async fn open<H: Host>(
     }
     // Touch ID, then the PIN, then the master password (profiles §4).
     let by_protector = if use_pin { local(shared, host, ctx, caller, why).await } else { None };
-    let typed = by_protector.is_none();
-    let result = match by_protector {
-        Some(session) => Ok(session),
-        None => session::unlock(host, ctx, why).await,
-    };
-    let reply = match result {
-        Ok(session) => opened(shared, ctx, session),
+    if let Some(reply) = by_protector {
+        return (reply, false);
+    }
+    let reply = match session::unlock(host, ctx, why).await {
+        Ok(session) => opened(shared, ctx, session).0,
         Err(e) => error(e),
     };
-    (reply, typed)
+    (reply, true)
 }
 
 /// The local unlock protectors in order: `biometric` (one touch, nothing to guess), then `pin`. An unknown caller
 /// raises no Touch ID sheet: the PIN or the master password question names what asks.
-async fn local<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, caller: &Caller, why: Option<&str>) -> Option<Session> {
+async fn local<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, caller: &Caller, why: Option<&str>) -> Option<Reply> {
     let unknown = matches!(caller, Caller::Unknown { .. });
-    let touched = if unknown { None } else { biometric::unlock(host, ctx, caller, why).await };
+    let touched = if unknown { None } else { biometric::unlock(shared, host, ctx, caller, why).await };
     match touched {
-        Some(session) => Some(session),
+        Some(reply) => Some(reply),
         None => pin::unlock(shared, host, ctx, caller, why).await,
     }
 }
 
 /// Hold an unlocked session: the SSH refusals of the locked time are forgotten. One that began before the machine slept
-/// is dropped, `Locked`: the next look would lock it, after its caller was told it is open.
-fn opened(shared: &Shared, ctx: &Ctx, session: Session) -> Reply {
+/// is dropped, `Locked`: the next look would lock it, after its caller was told it is open. The verdict is for the audit
+/// line of a protector's unlock, which only this can decide.
+fn opened(shared: &Shared, ctx: &Ctx, session: Session) -> (Reply, Verdict) {
     let last = shared.state.borrow().looked;
     if last.is_some_and(|last| slept(last, ctx.clock.asleep())) {
-        return error(AgentError::Locked);
+        return (error(AgentError::Locked), Verdict::Failed);
     }
     let mut st = shared.state.borrow_mut();
     st.ssh_declined.clear();
@@ -1324,7 +1323,7 @@ fn opened(shared: &Shared, ctx: &Ctx, session: Session) -> Reply {
     st.last_used = st.seen;
     st.slot = Some(session);
     st.mirror_due = true;
-    Reply::Done
+    (Reply::Done, Verdict::Confirmed)
 }
 
 /// Fetch `/sync`, keep it as the offline copy and show it to the vault. `wait` is false for the periodic sync, which

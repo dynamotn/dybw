@@ -377,6 +377,23 @@ async fn a_lock_while_the_pin_is_typed_leaves_the_profile_locked() {
     assert_eq!(protectors(&rig).await[0].attempts_left, Some(5));
 }
 
+/// The audit says unlocked only when the profile is.
+#[tokio::test]
+async fn a_pin_typed_after_the_machine_slept_is_not_logged_as_an_unlock() {
+    let (_dir, rig) = enrolled().await;
+    rig.host.answer(Answer::HeldText(PIN));
+    let agent = rig.agent.clone();
+    let pending = tokio::spawn(async move { agent.dispatch(unlock_op()).await });
+    crate::read_tests::until(|| rig.host.world().prompts.len() == 1).await;
+    crate::write_tests::sleep(&rig);
+    rig.host.world().release.notify_one();
+    assert_eq!(pending.await.unwrap(), err(AgentError::Locked));
+    assert_eq!(audited(&rig)[1..], [("unlock-pin", Verdict::Failed)]);
+    assert_eq!(asked(&rig), ["PIN:"], "nothing else is asked");
+    assert!(!unlocked(&rig).await);
+    assert_eq!(protectors(&rig).await[0].attempts_left, Some(5));
+}
+
 #[tokio::test]
 async fn a_sync_that_finds_the_key_still_good_keeps_the_pin() {
     let (_dir, rig) = enrolled().await;

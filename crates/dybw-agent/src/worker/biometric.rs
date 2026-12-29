@@ -16,14 +16,16 @@ use dybw_native::fsutil::{ensure_private_dir, write_private};
 use dybw_native::ports::kdf::BlockingArgon2;
 use dybw_native::ports::random::OsRandom;
 use dybw_peer::enclave::{self, Policy, PublicKey};
+use dybw_proto::Reply;
 use serde::{Deserialize, Serialize};
 
 use super::pin::{audit_as, audit_via, binding};
+use super::{Shared, opened};
 use crate::caller::Caller;
 use crate::host::Host;
 use crate::paths::remove_secret;
 use crate::policy::Verdict;
-use crate::session::{self, Ctx, Session};
+use crate::session::{self, Ctx};
 
 /// The protector's name, and its file under `<state>/unlock`.
 pub(crate) const BIOMETRIC: &str = "biometric";
@@ -110,9 +112,15 @@ fn bound_here(blob: &ProtectorBlob, device: &str, machine: &str) -> bool {
     field("deviceId") == Some(device) && field("machine") == Some(machine)
 }
 
-/// Try Touch ID, when the profile has the protector: `Some` session on success; `None` to go on to the PIN or the
+/// Try Touch ID, when the profile has the protector: on success the reply of [`opened`]; `None` to go on to the PIN or the
 /// master password. `why`: what asks for the unlock, when not the user.
-pub(super) async fn unlock<H: Host>(host: &H, ctx: &Ctx, caller: &Caller, why: Option<&str>) -> Option<Session> {
+pub(super) async fn unlock<H: Host>(
+    shared: &Shared,
+    host: &H,
+    ctx: &Ctx,
+    caller: &Caller,
+    why: Option<&str>,
+) -> Option<Reply> {
     let stored = read(ctx)?;
     // A file on a machine without a Secure Enclave (another build's, or a copy) can never open: it goes.
     if !host.enclave() {
@@ -164,8 +172,9 @@ pub(super) async fn unlock<H: Host>(host: &H, ctx: &Ctx, caller: &Caller, why: O
     };
     match session::unlock_with_key(ctx, user, account).await {
         Ok(session) => {
-            audit_sheet(ctx, caller, Verdict::Confirmed);
-            Some(session)
+            let (reply, verdict) = opened(shared, ctx, session);
+            audit_sheet(ctx, caller, verdict);
+            Some(reply)
         }
         Err(e) => {
             tracing::warn!(profile = %ctx.profile.name, "the biometric protector's key was refused: {e}");

@@ -535,7 +535,7 @@ async fn the_check_after_the_answer_decrypts_one_summary_not_the_vault() {
 }
 
 /// The machine sleeps for an hour: an hour goes by, awake for a second of it.
-fn sleep(rig: &Rig) {
+pub(crate) fn sleep(rig: &Rig) {
     rig.clock.advance(Duration::from_secs(3600), Duration::from_secs(1));
 }
 

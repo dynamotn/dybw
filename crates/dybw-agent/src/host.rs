@@ -238,6 +238,8 @@ pub(crate) mod fake {
         pub touches: VecDeque<Result<(), enclave::Error>>,
         /// The sheet never ends.
         pub touch_hangs: bool,
+        /// The next sheet waits for this before it is answered.
+        pub touch_held: Option<Arc<tokio::sync::Notify>>,
         /// The reason of every Touch ID sheet.
         pub reasons: Vec<String>,
         /// The access control of every Secure Enclave key made: `biometryAny`, and an Apple Watch.
@@ -322,6 +324,7 @@ pub(crate) mod fake {
                 enclave_fails: None,
                 touches: VecDeque::new(),
                 touch_hangs: false,
+                touch_held: None,
                 reasons: Vec::new(),
                 created: Vec::new(),
                 keychain: Arc::default(),
@@ -348,11 +351,14 @@ pub(crate) mod fake {
 
         /// One Touch ID sheet: shows `reason`, then answers the next scripted touch.
         async fn touch(&self, reason: String) -> Result<(), enclave::Error> {
-            let (touch, hangs) = {
+            let (touch, hangs, held) = {
                 let mut w = self.world();
                 w.reasons.push(reason);
-                (w.touches.pop_front().unwrap_or(Err(enclave::Error::Unavailable)), w.touch_hangs)
+                (w.touches.pop_front().unwrap_or(Err(enclave::Error::Unavailable)), w.touch_hangs, w.touch_held.take())
             };
+            if let Some(release) = held {
+                release.notified().await;
+            }
             if hangs {
                 std::future::pending::<()>().await;
             }
