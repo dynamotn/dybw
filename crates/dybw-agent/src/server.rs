@@ -154,7 +154,7 @@ pub async fn handle(agent: Arc<Agent>, mut stream: UnixStream) -> bool {
     // The peer is captured before anything is read, while its pid still names it; the policy re-checks it before a
     // reply.
     let Some(who) = identify(&agent, &stream, false).await else { return false };
-    let Some(request) = read_request(&mut stream, agent.read_timeout).await else { return false };
+    let Some(request) = read_request(&mut stream, agent.request_timeout).await else { return false };
     let stop = request.op == Op::StopAgent;
     // A `lock` and a stop are served however many requests wait on the user: they are what ends the wait. So is a
     // status, which waits for no one: a plain `dybw lock` asks for it first, to learn the default profile.
@@ -357,9 +357,11 @@ mod tests {
     async fn a_silent_client_is_cut_off_after_the_read_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let (mut agent, _) = agent(dir.path());
-        Arc::get_mut(&mut agent).unwrap().read_timeout = Duration::from_millis(50);
-        // The client sends half a header and then waits; the agent closes on it.
-        assert_eq!(answer(&agent, &[0, 0], false).await, None);
+        assert!(agent.request_timeout <= Duration::from_secs(2), "it holds a connection a lock may need");
+        Arc::get_mut(&mut agent).unwrap().request_timeout = Duration::from_millis(50);
+        // The client sends half a header and then waits; the agent closes on it, well before the reply's time is up.
+        let cut = answer(&agent, &[0, 0], false);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), cut).await.unwrap(), None);
         assert_eq!(agent.worker_count(), 0);
     }
 
@@ -491,7 +493,7 @@ mod tests {
     async fn serve_answers_connections_in_flight_before_it_stops_the_workers() {
         let dir = tempfile::Builder::new().prefix("d").tempdir_in("/tmp").unwrap();
         let (mut agent, _) = agent(dir.path());
-        Arc::get_mut(&mut agent).unwrap().read_timeout = Duration::from_secs(5);
+        Arc::get_mut(&mut agent).unwrap().request_timeout = Duration::from_secs(5);
         let (listener, _lock) = crate::socket::bind(&dir.path().join("run"), me()).unwrap();
         let path = dir.path().join("run/agent.sock");
         let served = tokio::spawn(serve(agent.clone(), listener, None, std::future::pending::<std::io::Result<()>>()));

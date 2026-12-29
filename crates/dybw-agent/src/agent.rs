@@ -25,7 +25,10 @@ use crate::worker::{Cmd, Now, Read, Recheck, Worker, Write, op_of};
 pub const TICK: Duration = Duration::from_secs(30);
 /// Wall time may run this much ahead of monotonic time between two ticks before it counts as a suspend.
 pub const SLEEP_SLACK: Duration = Duration::from_secs(60);
-/// How long a client has to send its request.
+/// How long a client has to send its request once it is identified. `dybw` has it ready before it connects; until it
+/// comes, the connection may be one of the few spare ones a `lock` needs ([`SPARE_CONNECTIONS`]).
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a client has to take its reply, and an SSH client to finish a message it began.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a shutdown lets connections in flight finish before it cancels them: a request may be waiting on a
 /// pinentry or the network.
@@ -145,6 +148,7 @@ pub struct Agent {
     /// The uid every peer must have.
     pub(crate) uid: u32,
     pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) request_timeout: Duration,
     pub(crate) read_timeout: Duration,
     pub(crate) drain_timeout: Duration,
     /// One permit per connection of the main socket, taken before it is accepted: past them, clients wait in the
@@ -189,6 +193,7 @@ impl Agent {
             uid: user.uid,
             user,
             clock,
+            request_timeout: REQUEST_TIMEOUT,
             read_timeout: READ_TIMEOUT,
             drain_timeout: DRAIN_TIMEOUT,
             slots: Arc::new(Semaphore::new(MAX_REQUESTS + SPARE_CONNECTIONS)),
