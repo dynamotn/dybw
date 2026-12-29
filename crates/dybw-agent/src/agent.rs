@@ -31,7 +31,7 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// pinentry or the network.
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Most requests served at once on the main socket, `lock` and `agent stop` aside. Each may wait minutes for the user,
+/// Most requests served at once on the main socket, `lock`, `status` and `agent stop` aside. Each may wait minutes for the user,
 /// with its connection open.
 pub const MAX_REQUESTS: usize = 512;
 /// Connections accepted beyond [`MAX_REQUESTS`]: room to read what a client wants when that many requests wait.
@@ -144,7 +144,7 @@ pub struct Agent {
     /// One permit per connection of the main socket, taken before it is accepted: past them, clients wait in the
     /// socket's queue and hold no descriptor here.
     pub(crate) slots: Arc<Semaphore>,
-    /// One permit per request served; `lock` and `agent stop` need none. Fewer than `slots`, and a request that gets
+    /// One permit per request served; `lock`, `status` and `agent stop` need none. Fewer than `slots`, and a request that gets
     /// none is refused at once, not kept waiting: so there is always a connection for a `lock` to come in on.
     pub(crate) requests: Semaphore,
     spawn: Spawn,

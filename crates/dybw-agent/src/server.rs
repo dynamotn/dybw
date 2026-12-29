@@ -156,9 +156,10 @@ pub async fn handle(agent: Arc<Agent>, mut stream: UnixStream) -> bool {
     let Some(who) = identify(&agent, &stream, false).await else { return false };
     let Some(request) = read_request(&mut stream, agent.read_timeout).await else { return false };
     let stop = request.op == Op::StopAgent;
-    // A `lock` and a stop are served however many requests wait on the user: they are what ends the wait.
+    // A `lock` and a stop are served however many requests wait on the user: they are what ends the wait. So is a
+    // status, which waits for no one: a plain `dybw lock` asks for it first, to learn the default profile.
     let turn = agent.requests.try_acquire();
-    let reply = if turn.is_ok() || matches!(request.op, Op::Lock { .. } | Op::StopAgent) {
+    let reply = if turn.is_ok() || matches!(request.op, Op::Lock { .. } | Op::StopAgent | Op::Status { .. }) {
         agent.dispatch_for(request.op, &who).await
     } else {
         tracing::warn!("too many requests at once: refused one");
@@ -553,12 +554,18 @@ mod tests {
         let (dir, agent, served, waiting) = crowded().await;
         // More requests than there are spare connections: each is refused at once and waits for nothing.
         let more = 2 * crate::agent::SPARE_CONNECTIONS;
-        let more: Vec<_> = (0..more).map(|_| asked(&dir, Op::Status { profile: None })).collect();
+        let list = || Op::List { profile: None, fields: vec![], folder: None };
+        let more: Vec<_> = (0..more).map(|_| asked(&dir, list())).collect();
         for refused in more {
             assert_eq!(refused.await.unwrap(), Reply::Error { error: AgentError::Busy });
         }
-        let lock = asked(&dir, Op::Lock { target: dybw_proto::Target::All });
-        assert_eq!(tokio::time::timeout(Duration::from_secs(5), lock).await.unwrap().unwrap(), Reply::Done);
+        // What a plain `dybw lock` and `rbw lock` send: a status for the name of the default profile, then the lock.
+        let soon = Duration::from_secs(5);
+        let status = tokio::time::timeout(soon, asked(&dir, Op::Status { profile: None })).await.unwrap().unwrap();
+        let Reply::Status { mut profiles, .. } = status else { panic!("{status:?}") };
+        let target = dybw_proto::Target::Profile(profiles.remove(0).profile);
+        let lock = asked(&dir, Op::Lock { target });
+        assert_eq!(tokio::time::timeout(soon, lock).await.unwrap().unwrap(), Reply::Done);
         // It ended the wait, and the places are free again.
         for w in waiting {
             assert_eq!(w.await.unwrap(), Reply::Error { error: AgentError::Locked });
