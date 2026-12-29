@@ -542,7 +542,10 @@ fn wake_check(shared: &Shared, ctx: &Ctx) {
     let last = shared.state.borrow_mut().looked.replace(now);
     if last.is_some_and(|last| slept(last, now)) {
         lock(shared);
-        tracing::info!(profile = %ctx.profile.name, "locked after a suspend");
+        // Clocks that still cannot be read lock at every look, but are no news.
+        if last != Some(now) {
+            tracing::info!(profile = %ctx.profile.name, "locked after a suspend");
+        }
     }
 }
 
@@ -1369,6 +1372,28 @@ async fn install(shared: &Shared, ctx: &Ctx, sync: serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[expect(clippy::unwrap_used, reason = "tests")]
+    fn a_worker_whose_clocks_cannot_be_read_says_so_once_and_locks_at_every_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let crate::agent::testing::Rig { agent, clock, .. } = crate::agent::testing::rig(dir.path());
+        let profile = agent.config.profile(Some("work")).unwrap();
+        let paths = crate::paths::ProfilePaths::with(dir.path(), &profile);
+        let ctx = Ctx { profile, paths, user: agent.user.clone(), audit: agent.audit.clone(), clock: clock.clone() };
+        let shared = Shared::default();
+        let _log = crate::agent::testing::log_to(dir.path());
+        wake_check(&shared, &ctx);
+        clock.set_asleep(None);
+        for _ in 0..3 {
+            // Whatever is held goes at each look, as the vault does.
+            shared.state.borrow_mut().held.push(crate::agent::testing::invoker());
+            wake_check(&shared, &ctx);
+            assert!(shared.state.borrow().held.is_empty());
+        }
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert_eq!(log.matches("locked after a suspend").count(), 1, "{log}");
+    }
 
     #[test]
     fn a_question_tells_apart_two_items_of_the_same_name() {

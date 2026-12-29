@@ -57,10 +57,7 @@ pub trait Clock: Send + Sync {
 /// Whether the machine slept between two readings of [`Clock::asleep`]. It fails towards locking: a reading that is
 /// missing, or that moved the wrong way, is a sleep. So nothing can be unlocked while the clocks cannot be read.
 pub(crate) fn slept(last: Option<i128>, now: Option<i128>) -> bool {
-    let (Some(last), Some(now)) = (last, now) else {
-        tracing::warn!("the clocks that tell a sleep cannot be read: taken for a sleep");
-        return true;
-    };
+    let (Some(last), Some(now)) = (last, now) else { return true };
     now.abs_diff(last) > SLEEP_SLACK.as_nanos()
 }
 
@@ -182,6 +179,8 @@ pub struct Agent {
     workers: Mutex<HashMap<String, Arc<Worker>>>,
     /// Held while a suspend is being handled, so a request that arrives meanwhile waits for every lock.
     last_tick: tokio::sync::Mutex<Option<i128>>,
+    /// The clocks could not be read at the last look: said in the log when it changes, not at every look.
+    blind: AtomicBool,
     pub(crate) stop: Notify,
     /// Set by `shutdown`: no worker starts after it.
     closed: AtomicBool,
@@ -218,6 +217,7 @@ impl Agent {
             lock_gate: None,
             workers: Mutex::default(),
             last_tick,
+            blind: AtomicBool::new(false),
             stop: Notify::new(),
             closed: AtomicBool::new(false),
         }
@@ -667,8 +667,16 @@ impl Agent {
     pub(crate) async fn guard(&self) {
         let mut last = self.last_tick.lock().await;
         let now = self.clock.asleep();
-        if slept(std::mem::replace(&mut *last, now), now) {
-            tracing::info!("suspend detected, locking every profile");
+        let blind = now.is_none();
+        if self.blind.swap(blind, Ordering::SeqCst) != blind {
+            let state = if blind { "cannot be read: every profile stays locked" } else { "can be read again" };
+            tracing::warn!("the clocks that tell a sleep {state}");
+        }
+        let before = std::mem::replace(&mut *last, now);
+        if slept(before, now) {
+            if before != now {
+                tracing::info!("suspend detected, locking every profile");
+            }
             #[cfg(test)]
             if let Some((reached, release)) = &self.lock_gate {
                 reached.notify_one();
@@ -736,6 +744,12 @@ pub(crate) mod testing {
         fn asleep(&self) -> Option<i128> {
             self.0.lock().unwrap().2
         }
+    }
+
+    /// What this thread logs from now on goes to `<dir>/log`, until the guard is dropped.
+    pub fn log_to(dir: &std::path::Path) -> tracing::subscriber::DefaultGuard {
+        let file = Arc::new(std::fs::File::create(dir.join("log")).unwrap());
+        tracing::subscriber::set_default(tracing_subscriber::fmt().with_ansi(false).with_writer(file).finish())
     }
 
     /// Every profile has the vector's email, since it is the salt of the vector's master key.
@@ -1350,6 +1364,28 @@ mod tests {
         // A reading that went back is a sleep too.
         clock.set_asleep(read.map(|r| r - (60 * MIN).as_nanos() as i128));
         assert!(!unlocked(&agent, "home").await);
+    }
+
+    #[tokio::test]
+    async fn clocks_that_cannot_be_read_are_logged_once_not_at_every_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let (agent, clock) = testing::agent(dir.path());
+        let _log = testing::log_to(dir.path());
+        let logged = || {
+            let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+            ["cannot be read", "can be read again", "suspend detected"].map(|what| log.matches(what).count())
+        };
+        let read = clock.asleep();
+        clock.set_asleep(None);
+        for _ in 0..3 {
+            agent.tick().await;
+        }
+        assert_eq!(logged(), [1, 0, 1]);
+        clock.set_asleep(read);
+        for _ in 0..3 {
+            agent.tick().await;
+        }
+        assert_eq!(logged(), [1, 1, 2]);
     }
 
     #[test]
