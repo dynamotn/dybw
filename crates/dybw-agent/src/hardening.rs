@@ -110,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn a_child_started_after_the_raise_gets_the_standard_descriptors_only() {
+    fn a_child_started_after_the_raise_gets_none_of_the_open_files() {
         let (limit, failed) = raise_nofile();
         assert_eq!(failed, None);
         assert_eq!(getrlimit(Resource::Nofile).current, Some(limit).filter(|l| *l != u64::MAX));
@@ -119,8 +119,9 @@ mod tests {
         assert_eq!(open.len(), 300);
         let out = std::process::Command::new("/bin/ls").arg("/dev/fd").output();
         let listed = out.map(|o| String::from_utf8_lossy(&o.stdout).lines().count()).unwrap_or_default();
-        // The three, and what `ls` itself opens to list them.
-        assert!((3..10).contains(&listed), "{listed} descriptors");
+        // The three, what `ls` itself opens to list them, and any a CI runner lets this process inherit: far fewer
+        // than the files opened here.
+        assert!((3..100).contains(&listed), "{listed} descriptors");
     }
 
     #[test]
