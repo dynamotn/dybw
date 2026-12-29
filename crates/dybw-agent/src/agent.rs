@@ -1354,9 +1354,11 @@ mod tests {
 
     #[test]
     fn the_real_clocks_see_no_sleep_while_the_machine_is_awake() {
-        let last = SystemClock.asleep();
+        let (last, begun) = (SystemClock.asleep(), SystemClock.mono());
         std::thread::sleep(Duration::from_millis(20));
         assert!(!slept(last, SystemClock.asleep()));
+        assert!(SystemClock.mono() - begun >= Duration::from_millis(20));
+        assert!(SystemClock.wall() > SystemTime::UNIX_EPOCH);
     }
 
     #[tokio::test]
