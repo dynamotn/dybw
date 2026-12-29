@@ -15,7 +15,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use dybw_core::profile::UnlockedVault;
 use dybw_core::totp::TotpKey;
@@ -274,8 +274,8 @@ struct State {
     last_used: Option<Instant>,
     /// The latest agent time any message carried: "now" for work that finishes later.
     seen: Option<Instant>,
-    /// Wall and monotonic time when this worker last looked ([`wake_check`]).
-    looked: Option<(SystemTime, Instant)>,
+    /// The agent's `Clock::asleep` when this worker last looked ([`wake_check`]); the outer `None`: it never did.
+    looked: Option<Option<i128>>,
     next_id: u64,
     /// The long commands running now, cancelled by a lock.
     inflight: HashMap<u64, AbortHandle>,
@@ -538,7 +538,7 @@ fn status(shared: &Shared, ctx: &Ctx) -> Reply {
 /// after the wake, ahead of both. So the worker looks too: before each message, and again each time it reaches for the
 /// open vault ([`with_vault`]) or is about to hold a new one.
 fn wake_check(shared: &Shared, ctx: &Ctx) {
-    let now = (ctx.clock.wall(), ctx.clock.mono());
+    let now = ctx.clock.asleep();
     let last = shared.state.borrow_mut().looked.replace(now);
     if last.is_some_and(|last| slept(last, now)) {
         lock(shared);
@@ -1314,7 +1314,7 @@ async fn local<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, caller: &Caller, w
 /// is dropped, `Locked`: the next look would lock it, after its caller was told it is open.
 fn opened(shared: &Shared, ctx: &Ctx, session: Session) -> Reply {
     let last = shared.state.borrow().looked;
-    if last.is_some_and(|last| slept(last, (ctx.clock.wall(), ctx.clock.mono()))) {
+    if last.is_some_and(|last| slept(last, ctx.clock.asleep())) {
         return error(AgentError::Locked);
     }
     let mut st = shared.state.borrow_mut();

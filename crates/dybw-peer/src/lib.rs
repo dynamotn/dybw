@@ -52,6 +52,24 @@ pub mod signals;
 #[cfg(feature = "fake")]
 pub use fake::Fake;
 
+/// The clock that goes on while the machine sleeps, and the same clock without the sleep: `clock_gettime(2)` of each
+/// system. macOS: `CLOCK_UPTIME_RAW` runs "in the same manner as `CLOCK_MONOTONIC_RAW`, but does not increment while the
+/// system is asleep". Linux: `CLOCK_BOOTTIME` is "identical to `CLOCK_MONOTONIC`, except that it also includes any time
+/// that the system is suspended"; its `CLOCK_MONOTONIC_RAW` does not include it.
+#[cfg(target_os = "macos")]
+const CLOCKS: (libc::clockid_t, libc::clockid_t) = (libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_UPTIME_RAW);
+#[cfg(target_os = "linux")]
+const CLOCKS: (libc::clockid_t, libc::clockid_t) = (libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC);
+
+/// How long the machine has slept, in nanoseconds from a fixed but unknown start (a Linux time namespace may shift it,
+/// also below zero): only the difference of two readings means anything. Setting the time does not change it. `None`
+/// when a clock cannot be read.
+pub fn asleep() -> Option<i128> {
+    // The clock that stops goes first, so a sleep between the two reads is in this reading, not only in the next.
+    let awake = raw::clock(CLOCKS.1)?;
+    Some(raw::clock(CLOCKS.0)? - awake)
+}
+
 /// Largest `argv` + environment block read for one process.
 pub const MAX_ARGS_BYTES: usize = 1 << 20;
 

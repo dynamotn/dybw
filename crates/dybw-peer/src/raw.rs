@@ -35,6 +35,14 @@ pub(crate) fn getsockopt(fd: RawFd, level: libc::c_int, name: libc::c_int, buf: 
     Ok((len as usize).min(buf.len()))
 }
 
+/// `clock_gettime`, in nanoseconds; `None` for a clock the system does not have.
+pub(crate) fn clock(id: libc::clockid_t) -> Option<i128> {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `t` is a live timespec the call writes; nothing is retained after it.
+    let rc = unsafe { libc::clock_gettime(id, &mut t) };
+    (rc == 0).then(|| i128::from(t.tv_sec) * 1_000_000_000 + i128::from(t.tv_nsec))
+}
+
 /// The home directory of `uid` in the password database, starting with a `start`-byte buffer and doubling it while
 /// the entry does not fit. `None`: no entry, an error, or a home that is not an absolute path.
 pub(crate) fn home_of(uid: u32, start: usize) -> Option<PathBuf> {
@@ -79,6 +87,20 @@ mod tests {
         let me = home_of(unsafe { libc::geteuid() }, 1024).unwrap();
         assert!(me.is_absolute());
         assert_eq!(home_of(4_000_000_000, 1024), None, "no such user");
+    }
+
+    /// Awake, both clocks run and stay together. Which one counts a sleep only a real sleep shows.
+    #[test]
+    fn the_two_clocks_agree_while_the_machine_is_awake() {
+        let read = || (clock(crate::CLOCKS.0).unwrap(), clock(crate::CLOCKS.1).unwrap(), crate::asleep().unwrap());
+        let before = read();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let after = read();
+        assert!(after.0 - before.0 >= 50_000_000 && after.1 - before.1 >= 50_000_000, "{before:?} {after:?}");
+        // Generous: a loaded machine may stop the thread between two reads.
+        assert!(after.2.abs_diff(before.2) < 5_000_000_000, "{before:?} {after:?}");
+        assert_ne!(crate::CLOCKS.0, crate::CLOCKS.1);
+        assert_eq!(clock(9999), None, "no such clock");
     }
 
     #[test]
