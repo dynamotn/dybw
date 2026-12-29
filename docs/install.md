@@ -3,7 +3,7 @@
 ## Install
 
 ```sh
-cargo install --git https://github.com/dynamotn/dybw.git --tag v1.0.0-rc.1 --locked dybw dybw-agent
+cargo install --git https://github.com/dynamotn/dybw.git --tag v1.0.0-rc.2 --locked dybw dybw-agent
 ```
 
 Building needs Rust 1.89 or newer. On macOS it also needs the Xcode Command Line Tools (`xcode-select --install`),
@@ -15,7 +15,7 @@ starts only the `dybw-agent` next to it, and the agent trusts only the `dybw` ne
 ### Prebuilt binaries
 
 Each `v*` tag has a [GitHub release](https://github.com/dynamotn/dybw/releases) with these assets, where
-`<version>` is the tag without its `v` (`1.0.0-rc.1`):
+`<version>` is the tag without its `v` (`1.0.0-rc.2`):
 
 | Platform | Asset |
 | --- | --- |
@@ -28,7 +28,7 @@ at its top level, with no enclosing directory. The macOS build is not signed or 
 the quarantine attribute, so fetch it with `curl` (as below) or clear it with `xattr -d com.apple.quarantine`.
 
 ```sh
-version=1.0.0-rc.1
+version=1.0.0-rc.2
 asset=dybw-$version-x86_64-linux-musl.tar.gz      # or aarch64-linux-musl, aarch64-apple-darwin
 base=https://github.com/dynamotn/dybw/releases/download/v$version
 curl -fsSLO "$base/$asset" -O "$base/$asset.sha256"

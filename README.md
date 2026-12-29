@@ -34,7 +34,7 @@ the SSH keys in your vault.
 ### Install
 
 ```sh
-cargo install --git https://github.com/dynamotn/dybw.git --tag v1.0.0-rc.1 --locked dybw dybw-agent
+cargo install --git https://github.com/dynamotn/dybw.git --tag v1.0.0-rc.2 --locked dybw dybw-agent
 ```
 
 Prebuilt binaries are on the [GitHub releases page](https://github.com/dynamotn/dybw/releases): static Linux builds
@@ -278,7 +278,7 @@ client) and ADR 0026 (the Keychain mirror). They live in the dybw specification 
 
 ## Status
 
-Release candidate **v1.0.0-rc.1**. It runs on macOS (Touch ID needs a Mac with a Secure Enclave) and Linux (the
+Release candidate **v1.0.0-rc.2**. It runs on macOS (Touch ID needs a Mac with a Secure Enclave) and Linux (the
 `login` protector needs `pam_bwss`). The minimum supported Rust version is 1.89. Login
 uses an API key only, so there is no password login and no 2FA prompt. Organization items are readable, and new
 items are personal.
