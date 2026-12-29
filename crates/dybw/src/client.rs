@@ -83,13 +83,19 @@ pub enum Error {
     Dir(String),
     #[error("cannot start the agent: {0}")]
     Start(String),
+    /// It holds its lock, but its socket refuses or is gone.
+    #[error(
+        "the agent is running but takes no connection: nothing was done, try again (or end the dybw-agent process)"
+    )]
+    Unreachable,
     #[error("cannot talk to the agent: {0}")]
     Io(#[from] std::io::Error),
     #[error("the agent sent an invalid reply: {0}")]
     Frame(#[from] FrameError),
 }
 
-/// Send `op` and read the reply. `Ok(None)`: no agent runs and `autostart` is off.
+/// Send `op` and read the reply. `Ok(None)`: no agent runs and `autostart` is off. An agent that runs but cannot be
+/// reached is an error.
 pub fn call(env: &Env, op: Op, autostart: bool) -> Result<Option<Reply>, Error> {
     let Some(mut stream) = connect(env, autostart)? else { return Ok(None) };
     stream.write_all(&encode(&Request::new(op))?).map_err(gone)?;
@@ -124,16 +130,21 @@ fn connect(env: &Env, autostart: bool) -> Result<Option<UnixStream>, Error> {
         return Ok(None);
     }
     let sock = env.socket();
-    match UnixStream::connect(&sock) {
-        Ok(s) => Ok(Some(s)),
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
-            if autostart {
-                start(env).map(Some)
-            } else {
-                Ok(None)
-            }
+    let deadline = Instant::now() + env.start_wait;
+    loop {
+        match UnixStream::connect(&sock) {
+            Ok(s) => return Ok(Some(s)),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {}
+            Err(e) => return Err(Error::Start(format!("cannot connect to {}: {e}", sock.display()))),
         }
-        Err(e) => Err(Error::Start(format!("cannot connect to {}: {e}", sock.display()))),
+        // Refused is not absent: the queue of a busy agent is full (macOS), or it is starting or ending.
+        if !dybw_agent::socket::running(&env.dir())? {
+            return if autostart { start(env).map(Some) } else { Ok(None) };
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Unreachable);
+        }
+        std::thread::sleep(POLL);
     }
 }
 

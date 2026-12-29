@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail, ensure};
 use rustix::fs::{FlockOperation, flock};
+use rustix::io::Errno;
+
+/// How often `bind` tries the lock, and the pause before each try but the first.
+const LOCK_TRIES: u32 = 5;
+const LOCK_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// `$XDG_RUNTIME_DIR/dybw`, else `$TMPDIR/dybw-<uid>` (`/tmp` when `TMPDIR` is unset): a directory only this user
 /// may use, so the socket inside needs no path-based trust.
@@ -49,13 +54,28 @@ pub fn bind(dir: &Path, uid: u32) -> anyhow::Result<(UnixListener, File)> {
     let lock_path = dir.join("agent.lock");
     let lock = OpenOptions::new().create(true).append(true).mode(0o600).open(&lock_path);
     let lock = lock.context(format!("open {}", lock_path.display()))?;
-    ensure!(
-        flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok(),
-        "dybw-agent is already running (the lock {} is held)",
-        lock_path.display()
-    );
+    // More than one try: a client asking whether an agent runs ([`running`]) holds the lock for a moment.
+    let taken = (0..LOCK_TRIES).any(|n| {
+        std::thread::sleep(LOCK_PAUSE * n.min(1));
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok()
+    });
+    ensure!(taken, "dybw-agent is already running (the lock {} is held)", lock_path.display());
     let listener = listen(&dir.join("agent.sock"), uid)?;
     Ok((listener, lock))
+}
+
+/// Whether an agent lives behind `dir`, by the lock it holds from before its socket is there until it ends. A socket
+/// that refuses says nothing of that: macOS refuses a connection while 128 others wait to be accepted. The lock is only
+/// tried, and shared, so that two clients asking at once do not take each other for an agent. An error is no answer.
+pub fn running(dir: &Path) -> std::io::Result<bool> {
+    let lock = match File::open(dir.join("agent.lock")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        lock => lock?,
+    };
+    match flock(&lock, FlockOperation::NonBlockingLockShared) {
+        Err(Errno::WOULDBLOCK) => Ok(true),
+        tried => Ok(tried.map(|()| false)?),
+    }
 }
 
 /// Bind `dir/ssh-agent.sock` (the SSH agent, profiles §8) as [`bind`] binds `agent.sock`, under the lock `bind`
@@ -180,6 +200,32 @@ mod tests {
         std::fs::remove_file(dir.join("agent.sock")).unwrap();
         assert!(err(bind(&dir, me())).contains("lock"));
         assert!(!dir.join("agent.sock").exists(), "the refused agent created nothing");
+    }
+
+    #[test]
+    fn an_agent_is_told_by_its_lock_and_the_question_keeps_none_from_starting() {
+        let base = base();
+        let dir = base.path().join("dybw");
+        assert!(!running(&dir).unwrap(), "no directory");
+        let first = bind(&dir, me()).unwrap();
+        std::fs::remove_file(dir.join("agent.sock")).unwrap();
+        assert!(running(&dir).unwrap(), "whatever its socket says");
+        drop(first);
+        assert!(!running(&dir).unwrap());
+        // Another client is asking at this very moment.
+        let asking = File::open(dir.join("agent.lock")).unwrap();
+        flock(&asking, FlockOperation::LockShared).unwrap();
+        assert!(!running(&dir).unwrap(), "a question is no agent");
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(asking);
+        });
+        let _agent = bind(&dir, me()).unwrap();
+        done.join().unwrap();
+        // A lock that cannot be opened: no answer, not "no agent".
+        let file = base.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(running(&file).is_err());
     }
 
     #[test]

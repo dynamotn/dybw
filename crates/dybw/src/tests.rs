@@ -705,6 +705,84 @@ fn commands_that_need_no_agent_do_not_start_one() {
     assert!(!started(&bin));
 }
 
+/// The lock a running agent holds.
+fn held(base: &Path) -> std::fs::File {
+    let lock = std::fs::File::create(base.join("dybw/agent.lock")).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    lock
+}
+
+/// Every command that would take a missing agent for "nothing to do", in both command lines, and one that would start
+/// an agent.
+const REACHING: &[&[&str]] = &[
+    &["dybw", "lock"],
+    &["dybw", "lock", "--all"],
+    &["dybw", "agent", "stop"],
+    &["dybw", "unlocked"],
+    &["dybw", "unlock", "list"],
+    &["dybw", "unlock"],
+    &["rbw", "lock"],
+    &["rbw", "stop-agent"],
+];
+
+fn typed(env: &Env, args: &[&str]) -> (u8, String) {
+    let (mut out, mut err) = (vec![], vec![]);
+    let code = dispatch(args.iter().map(Into::into).collect(), env, &mut out, &mut err);
+    (code, String::from_utf8(err).unwrap())
+}
+
+#[test]
+fn an_agent_that_runs_but_refuses_connections_is_never_taken_for_a_missing_one() {
+    let bin = agent_script("sleep 1");
+    for with_socket in [true, false] {
+        let base = base();
+        let _agent = held(base.path());
+        if with_socket {
+            // Refuses, as the full queue of a busy agent does on macOS.
+            drop(UnixListener::bind(base.path().join("dybw/agent.sock")).unwrap());
+        }
+        for args in REACHING {
+            let mut env = env_in(base.path(), None, Some(bin.path().into()));
+            env.start_wait = Duration::from_millis(100);
+            let (code, err) = typed(&env, args);
+            assert_ne!(code, 0, "{args:?}");
+            assert!(err.contains("the agent is running but takes no connection"), "{args:?}: {err}");
+        }
+    }
+    assert!(!started(&bin), "and no second agent is started");
+}
+
+#[test]
+fn a_stale_socket_without_an_agent_is_still_no_agent() {
+    let base = base();
+    drop(UnixListener::bind(base.path().join("dybw/agent.sock")).unwrap());
+    drop(held(base.path()));
+    for args in [&["dybw", "lock"][..], &["dybw", "lock", "--all"], &["dybw", "agent", "stop"], &["rbw", "lock"]] {
+        assert_eq!(typed(&env_in(base.path(), None, None), args), (0, s("")), "{args:?}");
+    }
+}
+
+/// The real thing: 128 connections wait in the queue of an agent that accepts none, then it goes on.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_lock_waits_out_the_full_queue_of_a_busy_agent() {
+    let base = base();
+    let _agent = held(base.path());
+    let sock = base.path().join("dybw/agent.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let queued: Vec<_> = (0..1000).map_while(|_| UnixStream::connect(&sock).ok()).collect();
+    assert!(queued.len() < 1000, "the queue is full: a connection is refused");
+    let waiting = queued.len();
+    let agent = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(queued);
+        (0..waiting).for_each(|_| drop(listener.accept().unwrap()));
+        serve(listener, vec![Act::Reply(Reply::Done)]).join().unwrap()
+    });
+    assert_eq!(typed(&env_in(base.path(), None, None), &["dybw", "lock", "--all"]), (0, s("")));
+    assert_eq!(agent.join().unwrap(), [Op::Lock { target: Target::All }]);
+}
+
 #[test]
 fn agent_stop_asks_a_running_agent_to_stop() {
     let (r, op) = one(&["agent", "stop"], Reply::Done);
@@ -1958,6 +2036,13 @@ fn doctor_checks_the_ssh_socket_itself() {
     drop(listener);
     let (_, out) = doctor_with(&env, None, true);
     assert!(out.contains("mode 0600, not listening (the agent is not running)"), "{out}");
+    let agent = held(base.path());
+    let mut short = env_in(base.path(), None, None);
+    short.start_wait = Duration::from_millis(100);
+    let (code, out) = doctor_with(&short, None, true);
+    assert!(out.contains("mode 0600, refuses connections though the agent is running (it may be busy)"), "{out}");
+    assert!(code == 1 && out.contains("[problem] agent: the agent is running but takes no connection"), "{out}");
+    drop(agent);
     std::fs::set_permissions(&sock, PermissionsExt::from_mode(0o644)).unwrap();
     let (code, out) = doctor_with(&env, None, true);
     assert!(code == 1 && out.contains("[problem] ssh agent socket: ") && out.contains("mode 0600"), "{out}");

@@ -129,7 +129,8 @@ fn sockets(env: &Env, r: &mut Report<'_>) -> std::io::Result<()> {
 /// how many listings were asked for, and whether `SSH_AUTH_SOCK` points at it.
 fn ssh_checks(env: &Env, config: &Config, r: &mut Report<'_>) -> std::io::Result<()> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    let path = socket::socket_dir(&env.var, env.uid).join("ssh-agent.sock");
+    let dir = socket::socket_dir(&env.var, env.uid);
+    let path = dir.join("ssh-agent.sock");
     let shown = path.display().to_string();
     match std::fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -137,7 +138,12 @@ fn ssh_checks(env: &Env, config: &Config, r: &mut Report<'_>) -> std::io::Result
         }
         Ok(m) if m.file_type().is_socket() && m.uid() == env.uid && m.mode() & 0o777 == 0o600 => {
             let listening = std::os::unix::net::UnixStream::connect(&path).is_ok();
-            let state = if listening { "listening" } else { "not listening (the agent is not running)" };
+            // A full queue refuses too (macOS): only the agent's lock tells that none runs.
+            let state = match (listening, socket::running(&dir).unwrap_or(true)) {
+                (true, _) => "listening",
+                (false, true) => "refuses connections though the agent is running (it may be busy)",
+                (false, false) => "not listening (the agent is not running)",
+            };
             r.ok("ssh agent socket", &format!("{shown}, mode 0600, {state}"))?;
         }
         _ => r.problem("ssh agent socket", &format!("{shown} is not a socket of yours with mode 0600"))?,
