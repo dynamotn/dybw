@@ -196,6 +196,8 @@ pub(crate) mod fake {
         pub sync_fails: bool,
         /// `/sync` never answers.
         pub sync_hangs: bool,
+        /// The next `/sync` waits for this before it is answered.
+        pub sync_held: Option<Arc<tokio::sync::Notify>>,
         /// Shows in the `/sync` body, so a test can tell one sync from another.
         pub sync_marker: u32,
         /// `METHOD path` of every request.
@@ -303,6 +305,7 @@ pub(crate) mod fake {
                 hostname: "testhost".into(),
                 sync_fails: false,
                 sync_hangs: false,
+                sync_held: None,
                 sync_marker: 0,
                 requests: Vec::new(),
                 device_names: Vec::new(),
@@ -441,6 +444,10 @@ pub(crate) mod fake {
                     _ => (200, r#"{"kdf":0,"kdfIterations":600000}"#.to_owned(), false),
                 }
             };
+            let held = self.0.lock().unwrap().sync_held.take_if(|_| path.starts_with("/api/sync"));
+            if let Some(release) = held {
+                release.notified().await;
+            }
             if hang {
                 std::future::pending::<()>().await;
             }

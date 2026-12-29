@@ -128,6 +128,24 @@ async fn a_login_password_handed_over_right_after_a_wake_leaves_the_profile_open
     assert_eq!(audited(&rig)[1..], [("unlock-login", Verdict::Confirmed)]);
 }
 
+/// The audit says unlocked only when the profile is.
+#[tokio::test]
+async fn a_login_password_whose_unlock_a_sleep_overtook_is_not_logged_as_an_unlock() {
+    let (dir, rig) = enrolled().await;
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    rig.host.world().sync_held = Some(release.clone());
+    let mut answers = rig.agent.handover(Ring::default().put(LOGIN, PW), Path::new("/nonexistent")).await;
+    // The worker has the password and waits for the server.
+    crate::read_tests::until(|| rig.host.world().sync_held.is_none()).await;
+    crate::write_tests::sleep(&rig);
+    release.notify_one();
+    assert_eq!(answers.remove(0).await.unwrap(), err(AgentError::Locked));
+    assert_eq!(audited(&rig)[1..], [("unlock-login", Verdict::Failed)]);
+    let status = rig.agent.dispatch(Op::Status { profile: org() }).await;
+    assert!(format!("{status:?}").contains("login_handover: None"), "{status:?}");
+    assert!(blob(&dir).exists() && !unlocked(&rig).await);
+}
+
 #[tokio::test]
 async fn a_password_that_opens_nothing_invalidates_the_protector_and_asks_nothing() {
     // A reset by root: the new password came with no old one, so nothing was re-wrapped (ruling C1).
