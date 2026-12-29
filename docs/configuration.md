@@ -17,6 +17,7 @@ clipboard_clear_seconds = 30
 
 [agent]
 touch_id_confirm = true
+lock_after_sleep_seconds = 60
 
 [ssh_agent]
 profiles = ["personal", "work"]
@@ -46,6 +47,7 @@ A profile takes each setting from its own section first, then from the top level
 | `server_url` | profile, required | none | The server, for example `https://vault.bitwarden.com` |
 | `email` | profile, required | none | The account's email |
 | `[agent] touch_id_confirm` | table | `true` | On a Mac with Touch ID, confirm reads with the Touch ID sheet; `false` uses the pinentry only |
+| `[agent] lock_after_sleep_seconds` | table | `60` | Every profile locks after the machine slept longer than this; a whole number, at least `2` |
 | `[ssh_agent] profiles` | table | none | The profiles whose SSH keys the SSH agent offers, in order |
 
 The file is checked strictly. A misspelt key is an error, even in a profile you are not using. A table the agent
@@ -56,6 +58,11 @@ you. The one exception is a program in the same Homebrew prefix as `dybw-agent`,
 home. Otherwise the agent refuses it, and `dybw doctor` says why.
 
 `touch_id_confirm = false` grants nothing, so it is safe in a synced file.
+
+For `lock_after_sleep_seconds`, `0` does not mean "off": it is an error, as is `1`. Short sleeps do not add up, except
+those between two looks of the agent at its clocks. It looks at every request, and about every 30 seconds while awake.
+
+The agent reads the file when it starts. After a change, run `dybw agent stop`; the next `dybw` starts it again.
 
 ## Choosing a profile
 

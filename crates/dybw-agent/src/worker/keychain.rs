@@ -186,7 +186,8 @@ mod tests {
         let user = dybw_native::fsutil::User { uid: rustix::process::geteuid().as_raw(), groups: None };
         let (audit, clock) =
             (std::sync::Arc::new(crate::policy::NoAudit), std::sync::Arc::new(crate::agent::SystemClock));
-        let ctx = Ctx { profile, paths, user, audit, clock };
+        let lock_after_sleep = crate::config::DEFAULT_LOCK_AFTER_SLEEP;
+        let ctx = Ctx { profile, paths, user, audit, clock, lock_after_sleep };
         keychain::set_switch(&ctx.paths.keychain, true).unwrap();
         let host = FakeHost::new();
         let fake = host.world().keychain.clone();

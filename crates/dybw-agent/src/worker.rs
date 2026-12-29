@@ -540,7 +540,7 @@ fn status(shared: &Shared, ctx: &Ctx) -> Reply {
 fn wake_check(shared: &Shared, ctx: &Ctx) {
     let now = ctx.clock.asleep();
     let last = shared.state.borrow_mut().looked.replace(now);
-    if last.is_some_and(|last| slept(last, now)) {
+    if last.is_some_and(|last| slept(last, now, ctx.lock_after_sleep)) {
         lock(shared);
         // Clocks that still cannot be read lock at every look, but are no news.
         if last != Some(now) {
@@ -1316,7 +1316,7 @@ async fn local<H: Host>(shared: &Shared, host: &H, ctx: &Ctx, caller: &Caller, w
 /// line of a protector's unlock, which only this can decide.
 fn opened(shared: &Shared, ctx: &Ctx, session: Session) -> (Reply, Verdict) {
     let last = shared.state.borrow().looked;
-    if last.is_some_and(|last| slept(last, ctx.clock.asleep())) {
+    if last.is_some_and(|last| slept(last, ctx.clock.asleep(), ctx.lock_after_sleep)) {
         return (error(AgentError::Locked), Verdict::Failed);
     }
     let mut st = shared.state.borrow_mut();
@@ -1380,7 +1380,9 @@ mod tests {
         let crate::agent::testing::Rig { agent, clock, .. } = crate::agent::testing::rig(dir.path());
         let profile = agent.config.profile(Some("work")).unwrap();
         let paths = crate::paths::ProfilePaths::with(dir.path(), &profile);
-        let ctx = Ctx { profile, paths, user: agent.user.clone(), audit: agent.audit.clone(), clock: clock.clone() };
+        let (user, audit) = (agent.user.clone(), agent.audit.clone());
+        let lock_after_sleep = agent.lock_after_sleep;
+        let ctx = Ctx { profile, paths, user, audit, clock: clock.clone(), lock_after_sleep };
         let shared = Shared::default();
         let _log = crate::agent::testing::log_to(dir.path());
         wake_check(&shared, &ctx);

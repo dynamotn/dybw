@@ -14,7 +14,7 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::task::JoinSet;
 
 use crate::caller::{Caller, Resolved, Resolver};
-use crate::config::{Config, Profile};
+use crate::config::{Config, DEFAULT_LOCK_AFTER_SLEEP, Profile};
 use crate::paths::ProfilePaths;
 use crate::policy::{Audit, AuditEvent, Verdict};
 use crate::read::Lookup;
@@ -23,8 +23,6 @@ use crate::worker::{Cmd, Now, Read, Recheck, Worker, Write, op_of};
 
 /// How often the idle and sleep checks run.
 pub const TICK: Duration = Duration::from_secs(30);
-/// The machine may sleep this long between two looks before it counts: the longest nap that locks nothing.
-pub const SLEEP_SLACK: Duration = Duration::from_secs(60);
 /// How long a client has to send its request once it is identified. `dybw` has it ready before it connects; until it
 /// comes, the connection may be one of the few spare ones a `lock` needs ([`SPARE_CONNECTIONS`]).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -54,11 +52,12 @@ pub trait Clock: Send + Sync {
     fn asleep(&self) -> Option<i128>;
 }
 
-/// Whether the machine slept between two readings of [`Clock::asleep`]. It fails towards locking: a reading that is
+/// Whether the machine slept longer than `limit` ([`Config::lock_after_sleep`]) between two readings of
+/// [`Clock::asleep`]. It fails towards locking: a reading that is
 /// missing, or that moved the wrong way, is a sleep. So nothing can be unlocked while the clocks cannot be read.
-pub(crate) fn slept(last: Option<i128>, now: Option<i128>) -> bool {
+pub(crate) fn slept(last: Option<i128>, now: Option<i128>, limit: Duration) -> bool {
     let (Some(last), Some(now)) = (last, now) else { return true };
-    now.abs_diff(last) > SLEEP_SLACK.as_nanos()
+    now.abs_diff(last) > limit.as_nanos()
 }
 
 /// The kind of an op for the log: never its contents.
@@ -156,6 +155,8 @@ pub struct Agent {
     /// The uid every peer must have.
     pub(crate) uid: u32,
     pub(crate) clock: Arc<dyn Clock>,
+    /// `[agent] lock_after_sleep_seconds`.
+    pub(crate) lock_after_sleep: Duration,
     pub(crate) request_timeout: Duration,
     pub(crate) read_timeout: Duration,
     pub(crate) drain_timeout: Duration,
@@ -197,12 +198,15 @@ impl Agent {
     ) -> Agent {
         let clock = Arc::new(SystemClock);
         let last_tick = tokio::sync::Mutex::new(clock.asleep());
+        // `Config::load` has checked it.
+        let lock_after_sleep = config.lock_after_sleep().unwrap_or(DEFAULT_LOCK_AFTER_SLEEP);
         Agent {
             config,
             home,
             uid: user.uid,
             user,
             clock,
+            lock_after_sleep,
             request_timeout: REQUEST_TIMEOUT,
             read_timeout: READ_TIMEOUT,
             drain_timeout: DRAIN_TIMEOUT,
@@ -253,6 +257,7 @@ impl Agent {
             user: self.user.clone(),
             audit: self.audit.clone(),
             clock: self.clock.clone(),
+            lock_after_sleep: self.lock_after_sleep,
         }));
         workers.insert(profile.name.clone(), w.clone());
         Some(w)
@@ -673,7 +678,7 @@ impl Agent {
             tracing::warn!("the clocks that tell a sleep {state}");
         }
         let before = std::mem::replace(&mut *last, now);
-        if slept(before, now) {
+        if slept(before, now, self.lock_after_sleep) {
             if before != now {
                 tracing::info!("suspend detected, locking every profile");
             }
@@ -817,8 +822,17 @@ pub(crate) mod testing {
         dir: &std::path::Path,
         wrap: impl FnOnce(Arc<dybw_peer::Fake>) -> Arc<dyn dybw_peer::ProcessSource>,
     ) -> Rig {
+        rig_on(dir, CONFIG, wrap)
+    }
+
+    /// `rig_with` over another config.
+    pub fn rig_on(
+        dir: &std::path::Path,
+        config: &str,
+        wrap: impl FnOnce(Arc<dybw_peer::Fake>) -> Arc<dyn dybw_peer::ProcessSource>,
+    ) -> Rig {
         let file = dir.join("config.toml");
-        std::fs::write(&file, CONFIG).unwrap();
+        std::fs::write(&file, config).unwrap();
         let host = FakeHost::new();
         let spawn: Spawn = Box::new({
             let host = host.clone();
@@ -1173,7 +1187,8 @@ mod tests {
         profile.lock_timeout = Duration::from_millis(1);
         let paths = ProfilePaths::with(&agent.home, &profile);
         let (user, audit) = (agent.user.clone(), agent.audit.clone());
-        let ctx = Ctx { profile, paths, user, audit, clock: clock.clone() };
+        let lock_after_sleep = agent.lock_after_sleep;
+        let ctx = Ctx { profile, paths, user, audit, clock: clock.clone(), lock_after_sleep };
         let worker = Worker::spawn(host.clone(), ctx);
         host.answer(crate::host::fake::Answer::Text(crate::host::fake::PASSWORD));
         // Expired from the start, so whenever the first periodic sync is due.
@@ -1314,7 +1329,7 @@ mod tests {
         install(&agent, &host, "work").await;
         install(&agent, &host, "home").await;
         // The longest nap let pass changes nothing, nor does setting the time, forward or back.
-        clock.advance(SLEEP_SLACK + Duration::from_secs(30), Duration::from_secs(30));
+        clock.advance(agent.lock_after_sleep + Duration::from_secs(30), Duration::from_secs(30));
         agent.tick().await;
         clock.set_wall(clock.wall() + 600 * MIN);
         agent.tick().await;
@@ -1327,6 +1342,38 @@ mod tests {
         clock.set_wall(SystemTime::UNIX_EPOCH);
         agent.tick().await;
         assert!(!unlocked(&agent, "work").await && !unlocked(&agent, "home").await);
+    }
+
+    /// The agent's guard and the worker's own look, each alone, by default and as set.
+    #[tokio::test]
+    async fn a_sleep_locks_past_the_configured_time_and_short_ones_do_not_add_up() {
+        const SECOND: Duration = Duration::from_secs(1);
+        let set = format!("{CONFIG}[agent]\nlock_after_sleep_seconds = 5\n");
+        for (config, short, long) in [(CONFIG, 60, 61), (set.as_str(), 4, 6)] {
+            let dir = tempfile::tempdir().unwrap();
+            let Rig { agent, clock, host, .. } = testing::rig_on(dir.path(), config, |tree| tree);
+            let nap = |secs: u32| clock.advance(secs * SECOND + SECOND, SECOND);
+            let list = || Cmd::List { fields: vec![], folder: None };
+            install(&agent, &host, "home").await;
+            let worker = agent.running("home").unwrap();
+            for _ in 0..3 {
+                nap(short);
+                agent.tick().await;
+                assert!(matches!(worker.call(list(), clock.mono()).await, Reply::Items { .. }), "{short} s");
+            }
+            // The worker, with no guard before it.
+            nap(long);
+            assert_eq!(worker.call(list(), clock.mono()).await, Reply::Error { error: AgentError::Locked }, "{long} s");
+            // The guard, seen in what it says: the worker would hide it.
+            let _log = testing::log_to(dir.path());
+            let suspends =
+                || std::fs::read_to_string(dir.path().join("log")).unwrap().matches("suspend detected").count();
+            agent.tick().await;
+            assert_eq!(suspends(), 1, "{long} s");
+            nap(short);
+            agent.tick().await;
+            assert_eq!(suspends(), 1, "{short} s");
+        }
     }
 
     /// The worker's own looks at the clock, with no guard of the agent before them.
@@ -1397,7 +1444,8 @@ mod tests {
     fn the_real_clocks_see_no_sleep_while_the_machine_is_awake() {
         let (last, begun) = (SystemClock.asleep(), SystemClock.mono());
         std::thread::sleep(Duration::from_millis(20));
-        assert!(!slept(last, SystemClock.asleep()));
+        // The strictest setting.
+        assert!(!slept(last, SystemClock.asleep(), Duration::from_secs(2)));
         assert!(SystemClock.mono() - begun >= Duration::from_millis(20));
         assert!(SystemClock.wall() > SystemTime::UNIX_EPOCH);
     }

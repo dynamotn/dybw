@@ -55,6 +55,7 @@ impl Config {
         }
         config.ssh_agent_profiles()?;
         config.touch_id_confirm()?;
+        config.lock_after_sleep()?;
         Ok(config)
     }
 
@@ -83,18 +84,39 @@ impl Config {
         Ok(names)
     }
 
-    /// `[agent] touch_id_confirm` (ADR 0006): whether the agent's yes-or-no confirmations use Touch ID where a Mac has
-    /// it; on by default. Off, they use the pinentry, as where Touch ID is unavailable: the same question, never a
-    /// grant, so a synced file may hold it. The agent owns the table, so it is checked strictly.
-    pub fn touch_id_confirm(&self) -> anyhow::Result<bool> {
+    /// `key` of the `[agent]` table. The agent owns the table, so it is checked strictly.
+    fn agent_key(&self, key: &str) -> anyhow::Result<Option<&Value>> {
         let shown = &self.shown;
-        let Some(table) = self.doc.get("agent") else { return Ok(true) };
+        let Some(table) = self.doc.get("agent") else { return Ok(None) };
         let table = table.as_table().with_context(|| format!("`agent` in {shown} must be a table"))?;
-        if let Some(key) = table.keys().find(|k| *k != "touch_id_confirm") {
+        if let Some(key) =
+            table.keys().find(|k| !["touch_id_confirm", "lock_after_sleep_seconds"].contains(&k.as_str()))
+        {
             bail!("unknown key `{key}` in [agent] in {shown}");
         }
-        let Some(value) = table.get("touch_id_confirm") else { return Ok(true) };
+        Ok(table.get(key))
+    }
+
+    /// `[agent] touch_id_confirm` (ADR 0006): whether the agent's yes-or-no confirmations use Touch ID where a Mac has
+    /// it; on by default. Off, they use the pinentry, as where Touch ID is unavailable: the same question, never a
+    /// grant, so a synced file may hold it.
+    pub fn touch_id_confirm(&self) -> anyhow::Result<bool> {
+        let Some(value) = self.agent_key("touch_id_confirm")? else { return Ok(true) };
+        let shown = &self.shown;
         value.as_bool().with_context(|| format!("`touch_id_confirm` in [agent] in {shown} must be true or false"))
+    }
+
+    /// `[agent] lock_after_sleep_seconds`: a sleep of the machine longer than this locks every profile. At least 2, and
+    /// 0 is not "off": below that, the clocks' rounding or a thread paused between two reads would pass for a sleep.
+    pub fn lock_after_sleep(&self) -> anyhow::Result<Duration> {
+        let Some(value) = self.agent_key("lock_after_sleep_seconds")? else { return Ok(DEFAULT_LOCK_AFTER_SLEEP) };
+        let seconds = value.as_integer().and_then(|n| u64::try_from(n).ok()).filter(|n| *n >= 2);
+        seconds.map(Duration::from_secs).with_context(|| {
+            let shown = &self.shown;
+            format!(
+                "`lock_after_sleep_seconds` in [agent] in {shown} must be a whole number of at least 2, not {value}"
+            )
+        })
     }
 
     /// The profile `name`, else the file's `default`. The file is validated as a whole, and the profile strictly;
@@ -146,6 +168,9 @@ impl Config {
         }
     }
 }
+
+/// `[agent] lock_after_sleep_seconds` when it is not set.
+pub const DEFAULT_LOCK_AFTER_SLEEP: Duration = Duration::from_secs(60);
 
 /// profiles §1.
 pub const DEFAULT_CLIPBOARD_CLEAR_SECONDS: u64 = 30;
@@ -222,6 +247,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, format!("{TWO}[agent]\ntouch_id_confirm = 1\n")).unwrap();
+        assert!(Config::load(&path).is_err(), "checked at load");
+    }
+
+    #[test]
+    fn lock_after_sleep_is_a_minute_unless_the_agent_table_sets_at_least_two_seconds() {
+        let set = |v: &str| config(&format!("{TWO}[agent]\nlock_after_sleep_seconds = {v}\n")).lock_after_sleep();
+        assert_eq!(config(TWO).lock_after_sleep().unwrap(), Duration::from_secs(60));
+        let other = config(&format!("{TWO}[agent]\ntouch_id_confirm = false\n"));
+        assert_eq!(other.lock_after_sleep().unwrap(), Duration::from_secs(60));
+        assert_eq!(set("2").unwrap(), Duration::from_secs(2));
+        assert_eq!(set("300").unwrap(), Duration::from_secs(300));
+        for bad in ["0", "1", "-5", "\"60\"", "5.0", "true"] {
+            let e = format!("{:#}", set(bad).unwrap_err());
+            let names = ["`lock_after_sleep_seconds`", "config.toml", "at least 2"];
+            assert!(names.iter().all(|n| e.contains(n)), "{bad}: {e}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, format!("{TWO}[agent]\nlock_after_sleep_seconds = 0\n")).unwrap();
         assert!(Config::load(&path).is_err(), "checked at load");
     }
 

@@ -243,8 +243,9 @@ Every command takes `-p, --profile <name>`, and falls back to `DYBW_PROFILE` and
 the calling process, its parents and its executable, then applies the policy and writes the audit line. It hands
 the request to the worker of that profile. Each worker holds one unlocked vault through
 [dybw-core](https://gitlab.com/dynamo-tools/dybw-core), which does the crypto and the API calls. Workers lock
-after the idle timeout, after the machine sleeps and on `dybw lock`, and their keys are zeroized. The SSH agent
-runs in the same process.
+after the idle timeout, after the machine sleeps for longer than `[agent] lock_after_sleep_seconds` (one minute by
+default; short sleeps do not add up) and on `dybw lock`, and their keys are zeroized. The SSH agent runs in the same
+process.
 
 | Crate | Role |
 |-------|------|

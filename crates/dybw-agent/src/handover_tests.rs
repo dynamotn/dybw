@@ -146,6 +146,47 @@ async fn a_login_password_whose_unlock_a_sleep_overtook_is_not_logged_as_an_unlo
     assert!(blob(&dir).exists() && !unlocked(&rig).await);
 }
 
+/// Every protector's unlock follows `[agent] lock_after_sleep_seconds`, here 5, when the machine sleeps during it.
+#[tokio::test]
+async fn an_unlock_is_held_or_refused_by_the_configured_sleep() {
+    let config = format!("{}[agent]\nlock_after_sleep_seconds = 5\n", crate::agent::testing::CONFIG);
+    let second = std::time::Duration::from_secs(1);
+    for (name, op) in [("pin", "unlock-pin"), ("biometric", "unlock-biometric"), ("login", "unlock-login")] {
+        for (nap, reply, verdict) in
+            [(4, Reply::Done, Verdict::Confirmed), (6, err(AgentError::Locked), Verdict::Failed)]
+        {
+            let (_dir, rig) = crate::pin_tests::world_on(&config);
+            answer(&rig, &[PASSWORD]);
+            if name != "biometric" {
+                answer(&rig, &[PW, PW]);
+            }
+            let add = Op::UnlockAdd { profile: org(), protector: name.into(), any: false, watch: false };
+            assert_eq!(rig.agent.dispatch(add).await, Reply::Done);
+            assert_eq!(rig.agent.dispatch(lock_op()).await, Reply::Done);
+            // The unlock waits for the server; what the user gives next is ready.
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            rig.host.world().sync_held = Some(release.clone());
+            let agent = rig.agent.clone();
+            let pending = tokio::spawn(async move {
+                if name == "login" {
+                    let ring = Ring::default();
+                    return agent.handover(ring.put(LOGIN, PW), Path::new("/x")).await.remove(0).await.unwrap();
+                }
+                agent.dispatch(Op::Unlock { profile: org() }).await
+            });
+            answer(&rig, &[PW]);
+            rig.host.world().touches.push_back(Ok(()));
+            crate::read_tests::until(|| rig.host.world().sync_held.is_none()).await;
+            rig.clock.advance(nap * second + second, second);
+            release.notify_one();
+            assert_eq!(pending.await.unwrap(), reply, "{name}, {nap} s");
+            let last = rig.audit.events().last().map(|e| (e.op, e.verdict));
+            assert_eq!(last, Some((op, verdict)), "{name}, {nap} s");
+            assert_eq!(unlocked(&rig).await, reply == Reply::Done, "{name}, {nap} s");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_password_that_opens_nothing_invalidates_the_protector_and_asks_nothing() {
     // A reset by root: the new password came with no old one, so nothing was re-wrapped (ruling C1).

@@ -199,6 +199,7 @@ mod tests {
             user,
             audit: std::sync::Arc::new(crate::policy::NoAudit),
             clock: std::sync::Arc::new(crate::agent::SystemClock),
+            lock_after_sleep: crate::config::DEFAULT_LOCK_AFTER_SLEEP,
         });
         let status = worker.call(crate::worker::Cmd::Status, std::time::Instant::now()).await;
         assert!(matches!(status, Reply::Status { .. }));

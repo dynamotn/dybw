@@ -46,6 +46,8 @@ pub struct Ctx {
     pub audit: std::sync::Arc<dyn Audit>,
     /// The agent's clocks, by which the worker tells that the machine slept.
     pub clock: std::sync::Arc<dyn Clock>,
+    /// A sleep longer than this locks (`[agent] lock_after_sleep_seconds`).
+    pub lock_after_sleep: std::time::Duration,
 }
 
 impl Ctx {
@@ -564,6 +566,7 @@ mod tests {
             user: User { uid: rustix::process::geteuid().as_raw(), groups: None },
             audit: std::sync::Arc::new(crate::policy::NoAudit),
             clock: std::sync::Arc::new(crate::agent::SystemClock),
+            lock_after_sleep: crate::config::DEFAULT_LOCK_AFTER_SLEEP,
         }
     }
 

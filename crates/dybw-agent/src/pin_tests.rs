@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use dybw_proto::{AgentError, Op, ProtectorInfo, Reply, Target};
 
-use crate::agent::testing::{Rig, rig, seed_credentials};
+use crate::agent::testing::{Rig, seed_credentials};
 use crate::caller::{Caller, Via};
 use crate::host::fake::Answer;
 use crate::policy::Verdict;
@@ -41,8 +41,13 @@ pub(crate) fn ai() -> Caller {
 
 /// The org account's vault, logged in, locked.
 pub(crate) fn world() -> (tempfile::TempDir, Rig) {
+    world_on(crate::agent::testing::CONFIG)
+}
+
+/// [`world`] over another config.
+pub(crate) fn world_on(config: &str) -> (tempfile::TempDir, Rig) {
     let dir = tempfile::tempdir().unwrap();
-    let rig = rig(dir.path());
+    let rig = crate::agent::testing::rig_on(dir.path(), config, |tree| tree);
     rig.host.vault(include_str!("../tests/fixtures/org-vault.json"));
     seed_credentials(&rig.agent, "org");
     (dir, rig)
