@@ -108,6 +108,8 @@ impl Agent {
         }
         let Some(token) = token else { return Vec::new() };
         tracing::info!(change = old.is_some(), "a login password was handed over");
+        // It often comes right after a wake: the lock for that sleep goes first, or it would undo this unlock.
+        self.guard().await;
         let mut answers = Vec::new();
         for name in &names {
             let worker = self.config.profile(Some(name)).ok().and_then(|p| self.worker(&p));

@@ -118,6 +118,17 @@ async fn a_login_protector_is_kept_on_disk_and_the_password_handed_over_unlocks(
 }
 
 #[tokio::test]
+async fn a_login_password_handed_over_right_after_a_wake_leaves_the_profile_open() {
+    let (_dir, rig) = enrolled().await;
+    crate::write_tests::sleep(&rig);
+    // No request and no tick came since the wake; the next ones do not lock what the password opened.
+    assert!(login(&rig, PW).await);
+    rig.agent.tick().await;
+    assert!(unlocked(&rig).await);
+    assert_eq!(audited(&rig)[1..], [("unlock-login", Verdict::Confirmed)]);
+}
+
+#[tokio::test]
 async fn a_password_that_opens_nothing_invalidates_the_protector_and_asks_nothing() {
     // A reset by root: the new password came with no old one, so nothing was re-wrapped (ruling C1).
     let (dir, rig) = enrolled().await;
