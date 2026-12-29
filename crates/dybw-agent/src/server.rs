@@ -144,7 +144,12 @@ pub(crate) async fn identify(agent: &Agent, stream: &UnixStream, client: bool) -
         return None;
     };
     let resolver = agent.resolver.clone();
-    Some(if client { resolver.resolve_client_async(peer).await } else { resolver.resolve_async(peer).await })
+    let resolve =
+        async { if client { resolver.resolve_client_async(peer).await } else { resolver.resolve_async(peer).await } };
+    // The resolver bounds the wait for files itself. Past this it has not even walked the process table: whether an AI
+    // agent asks is not known, so the connection is refused rather than given any class.
+    let resolved = tokio::time::timeout(agent.read_timeout, resolve).await;
+    resolved.inspect_err(|_| tracing::warn!("refused a connection whose peer took too long to identify")).ok()
 }
 
 /// One connection. A peer of another uid, a slow or oversize or malformed or wrong-version request is dropped

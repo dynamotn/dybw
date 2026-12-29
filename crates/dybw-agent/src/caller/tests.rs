@@ -507,6 +507,68 @@ fn an_unreadable_invoker_file_is_unknown() {
     assert!(unknown(&t.caller()).contains("cannot be read"));
 }
 
+fn fifo(t: &Tree, name: &str) -> PathBuf {
+    let path = t.dir.path().canonicalize().unwrap().join(name);
+    assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+    path
+}
+
+/// A FIFO put where an invoker's file was: opening it would wait for a writer that never comes.
+#[test]
+fn a_fifo_is_neither_waited_for_nor_hashed() {
+    let t = Tree::new();
+    let path = fifo(&t, "swapped");
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let opened = open_regular(&path).is_err() && hash_of(&path).is_err();
+        // Already open, as the peer crate may hand it over.
+        let ends = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let later = Some(SystemTime::now() + Duration::from_secs(3600));
+        done.send((opened, hash_file(ends, later, None, &|| {}))).unwrap();
+    });
+    let (refused, hashed) = finished.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(refused);
+    assert!(hashed.unwrap_err().contains("not a file"));
+}
+
+/// The process table of the tests, on a mount that hangs: no executable is ever opened.
+struct Hangs(Arc<Fake>);
+
+impl ProcessSource for Hangs {
+    fn peer_of(&self, sock: std::os::fd::BorrowedFd<'_>) -> Result<Peer, dybw_peer::Error> {
+        self.0.peer_of(sock)
+    }
+    fn process(&self, pid: u32) -> Result<Process, dybw_peer::Error> {
+        self.0.process(pid)
+    }
+    fn still_same(&self, peer: &Peer) -> bool {
+        self.0.still_same(peer)
+    }
+    fn executable(&self, _: u32, _: &Path) -> std::io::Result<std::fs::File> {
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[test]
+fn an_invoker_whose_file_cannot_be_read_in_time_is_unknown_and_an_ai_agent_is_still_one() {
+    let t = Tree::new();
+    let app = t.file("app", "binary");
+    t.dybw(50);
+    t.add(50, &app, 1, Some(&["app"]), Some(&[]));
+    let mut resolver = Resolver::new(Arc::new(Hangs(t.fake.clone())), Harnesses::default());
+    resolver.patience = Duration::from_millis(100);
+    let caller = || resolver.resolve(t.fake.peer_of(std::io::stdin().as_fd()).unwrap()).caller;
+    assert!(unknown(&caller()).contains("took too long"));
+    // The threads that hang are counted, and no more than so many are ever started.
+    let _hanging = vec![resolver.readers.clone(); MAX_READERS];
+    assert!(unknown(&caller()).contains("too many"));
+    // Whatever the file does, what tells an AI agent was looked at before.
+    t.add(50, &app, 1, Some(&["app"]), Some(&["CLAUDECODE"]));
+    assert!(matches!(caller(), Caller::Ai { .. }));
+}
+
 #[test]
 fn reading_is_capped() {
     let t = Tree::new();

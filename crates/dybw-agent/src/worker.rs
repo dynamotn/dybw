@@ -1162,7 +1162,9 @@ async fn change_policy<H: Host>(
         audit(ctx, caller, (op, None), None, Verdict::Denied);
         return error(AgentError::Denied);
     }
-    let change = match plan(asked) {
+    // Off this thread: it reads a file the caller named, which a hung mount may hold for good.
+    let planned = tokio::task::spawn_blocking(move || plan(asked)).await;
+    let change = match planned.unwrap_or(Err(AgentError::Internal)) {
         Ok(change) => change,
         Err(e) => return error(e),
     };

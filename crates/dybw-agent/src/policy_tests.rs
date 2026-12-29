@@ -557,6 +557,49 @@ impl dybw_peer::ProcessSource for Flips {
     }
 }
 
+/// A process table that never answers.
+struct Stuck;
+
+impl dybw_peer::ProcessSource for Stuck {
+    fn peer_of(&self, _: std::os::fd::BorrowedFd<'_>) -> Result<dybw_peer::Peer, dybw_peer::Error> {
+        Err(dybw_peer::Error::Gone)
+    }
+    fn process(&self, _: u32) -> Result<dybw_peer::Process, dybw_peer::Error> {
+        Err(dybw_peer::Error::Gone)
+    }
+    fn still_same(&self, _: &dybw_peer::Peer) -> bool {
+        // Longer than the test waits, not for ever: the runtime waits for this thread at its end.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        false
+    }
+    fn executable(&self, _: u32, _: &std::path::Path) -> std::io::Result<std::fs::File> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
+#[tokio::test]
+async fn a_peer_that_cannot_be_identified_in_time_is_refused_and_lets_go_of_its_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rig = rig_with(dir.path(), |_| Arc::new(Stuck));
+    Arc::get_mut(&mut rig.agent).unwrap().read_timeout = std::time::Duration::from_millis(100);
+    let (_client, server) = tokio::net::UnixStream::pair().unwrap();
+    let handled = crate::server::handle(rig.agent.clone(), server);
+    assert!(!tokio::time::timeout(std::time::Duration::from_secs(2), handled).await.unwrap());
+    assert_eq!(rig.agent.worker_count(), 0);
+}
+
+#[tokio::test]
+async fn a_policy_change_naming_a_fifo_is_refused_and_holds_up_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = rig(dir.path());
+    let fifo = dir.path().join("fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let invoker = fifo.to_str().unwrap().to_owned();
+    let allow = policy_op(PolicyAction::Allow { invoker, script: None, detached: false });
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(10), rig.agent.dispatch(allow)).await;
+    assert_eq!(reply.unwrap(), err(AgentError::Config));
+}
+
 #[tokio::test]
 async fn a_peer_that_goes_after_the_worker_opened_the_item_still_gets_no_value() {
     let dir = tempfile::tempdir().unwrap();

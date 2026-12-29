@@ -103,9 +103,10 @@ pub(crate) fn exe_uuid(image: &[u8]) -> Option<[u8; 16]> {
     (uuid != [0; 16]).then_some(uuid)
 }
 
-/// The file at the path: macOS has no handle on the running image.
+/// The file at the path: macOS has no handle on the running image. Not waited for: a FIFO may be there by now.
 pub(crate) fn executable(_pid: u32, exe: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(exe)
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(exe)
 }
 
 /// Nothing to add to the identity re-check on macOS.
@@ -211,6 +212,18 @@ mod tests {
         let out = Command::new("/usr/sbin/ioreg").args(["-rd1", "-c", "IOPlatformExpertDevice"]).output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(text.contains(&format!("\"IOPlatformUUID\" = \"{id}\"")), "{id} not in ioreg");
+    }
+
+    #[test]
+    fn a_fifo_at_the_executables_path_is_not_waited_for() {
+        let fifo = std::env::temp_dir().join(format!("dybw-peer-fifo-{}", std::process::id()));
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (done, opened) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || done.send(executable(1, &path).is_ok()));
+        let opened = opened.recv_timeout(std::time::Duration::from_secs(10));
+        std::fs::remove_file(&fifo).unwrap();
+        assert!(opened.unwrap());
     }
 
     #[test]

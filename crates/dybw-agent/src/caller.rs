@@ -15,6 +15,10 @@ use sha2::{Digest, Sha256};
 
 /// Largest script or executable hashed; a bigger one is `Unknown`.
 const MAX_HASH_BYTES: u64 = 64 << 20;
+/// How long finding and hashing an invoker's file may take. On a mount that hangs it never ends.
+const FILE_PATIENCE: Duration = Duration::from_secs(5);
+/// Most threads doing that at once, the ones that hang included; past it an invoker is `Unknown`.
+const MAX_READERS: usize = 1024;
 /// The CLI (and the `rbw` stand-in): a `dybw` run by one of these is looked through.
 const CLI_NAMES: [&str; 2] = ["dybw", "rbw"];
 /// Processes that adopt orphans: an invoker named so is a detached caller, not a program that ran dybw.
@@ -318,11 +322,14 @@ pub struct Resolver {
     harnesses: Harnesses,
     /// The `dybw` next to the agent's own executable: a peer that is this file needs no note in the audit.
     companion: Option<PathBuf>,
+    pub(crate) patience: Duration,
+    /// Held by every thread reading an invoker's file.
+    readers: Arc<()>,
 }
 
 impl Resolver {
     pub fn new(source: Arc<dyn ProcessSource>, harnesses: Harnesses) -> Self {
-        Self { source, harnesses, companion: None }
+        Self { source, harnesses, companion: None, patience: FILE_PATIENCE, readers: Arc::default() }
     }
 
     /// Set the companion CLI (canonical path).
@@ -446,29 +453,27 @@ impl Resolver {
             peer: peer_exe.clone().filter(|exe| !client && self.companion.as_ref() != Some(exe)),
             parent: chain.get(1).filter(|_| client).map(|p| p.exe.clone()),
         };
-        match self.identify(process, at) {
+        match self.identify_in_time(process, at) {
             // A reparented invoker fails the re-check on its ppid; an SSH client's parent is held to it too.
             Ok(caller) => (caller, seen.into_iter().take(index + 1 + usize::from(client)).collect()),
             Err(why) => (unknown(&why), seen),
         }
     }
 
-    fn identify(&self, p: &Process, at: At) -> Result<Caller, String> {
-        let found = match flag_letters(&p.exe) {
-            Some(letters) => script_of(p, letters)?,
-            None => None,
-        };
-        let relative = found.as_ref().is_some_and(|(_, relative)| *relative);
-        let script = found.map(|(path, _)| path);
-        // The script, or the running image of the executable (Linux: through /proc, whatever the path names now).
-        let file = match &script {
-            Some(script) => std::fs::File::open(script),
-            None => self.source.executable(at.pid, &p.exe),
-        };
-        let file = file.map_err(|_| "the invoker's file cannot be read".to_owned())?;
-        let uuid = if script.is_none() { p.exe_uuid } else { None };
-        let hash = hash_file(file, p.started, uuid, &|| {})?;
-        Ok(Caller::Invoker { exe: p.exe.clone(), script, hash, relative, at })
+    /// [`identify`] on a thread of its own, given up on after `patience`: a file on a mount that hangs must not hold the
+    /// connection. Only the files are waited for, and only after the search for an AI harness: running out of time can
+    /// make a named invoker unknown, never an AI agent.
+    fn identify_in_time(&self, p: &Process, at: At) -> Result<Caller, String> {
+        if Arc::strong_count(&self.readers) > MAX_READERS {
+            return Err("too many files are being read".into());
+        }
+        let (source, p, reading) = (self.source.clone(), p.clone(), self.readers.clone());
+        let (tx, found) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(identify(&*source, &p, at));
+            drop(reading);
+        });
+        found.recv_timeout(self.patience).unwrap_or_else(|_| Err("the invoker's file took too long to read".into()))
     }
 
     fn ai(&self, chain: &[Process], invoker: Option<&Process>) -> Option<Caller> {
@@ -481,6 +486,25 @@ impl Resolver {
             .next()
             .map(|h| Caller::Ai { harness: h.into(), via: Via::Marker })
     }
+}
+
+/// Name the invoker `p`: its script when it is an interpreter, and the hash of what it runs.
+fn identify(source: &dyn ProcessSource, p: &Process, at: At) -> Result<Caller, String> {
+    let found = match flag_letters(&p.exe) {
+        Some(letters) => script_of(p, letters)?,
+        None => None,
+    };
+    let relative = found.as_ref().is_some_and(|(_, relative)| *relative);
+    let script = found.map(|(path, _)| path);
+    // The script, or the running image of the executable (Linux: through /proc, whatever the path names now).
+    let file = match &script {
+        Some(script) => open_regular(script),
+        None => source.executable(at.pid, &p.exe),
+    };
+    let file = file.map_err(|_| "the invoker's file cannot be read".to_owned())?;
+    let uuid = if script.is_none() { p.exe_uuid } else { None };
+    let hash = hash_file(file, p.started, uuid, &|| {})?;
+    Ok(Caller::Invoker { exe: p.exe.clone(), script, hash, relative, at })
 }
 
 /// Index in `chain` (peer first) of the invoker: the first ancestor that is not `dybw`/`rbw`. `None` for an orphan
@@ -557,6 +581,14 @@ fn script_of(p: &Process, letters: &[char]) -> Result<Option<(PathBuf, bool)>, S
     }
 }
 
+/// Open `path` to read, if it is a regular file. Opening a FIFO otherwise waits for a writer, for good.
+fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = rustix::fs::OFlags::NONBLOCK.bits() as i32;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+    if file.metadata()?.is_file() { Ok(file) } else { Err(std::io::Error::other("not a regular file")) }
+}
+
 fn read_capped(file: &std::fs::File, cap: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(cap + 1).read_to_end(&mut bytes)?;
@@ -597,6 +629,10 @@ fn hash_file(
 ) -> Result<String, String> {
     let unreadable = |_| "the invoker's file cannot be read".to_owned();
     let md = file.metadata().map_err(unreadable)?;
+    // Not a FIFO or a device: it would hash as empty.
+    if !md.is_file() {
+        return Err("the invoker's file is not a file".into());
+    }
     let started = started.ok_or("the invoker's start time is unknown")?;
     if changed(&md).is_none_or(|t| t > started + TICK) {
         return Err("the invoker's file changed after it started".into());
@@ -615,7 +651,7 @@ fn hash_file(
 /// SHA-256 (hex) of a file the user names (`dybw policy allow`): the start-time rule is for a running process.
 pub fn hash_of(path: &Path) -> Result<String, String> {
     let read = || {
-        let file = std::fs::File::open(path)?;
+        let file = open_regular(path)?;
         digest(&mut &file, file.metadata()?.len(), MAX_HASH_BYTES, false)
     };
     read().map(|(hash, _)| hash).map_err(|_| "the file cannot be read".to_owned())
