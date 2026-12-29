@@ -42,7 +42,7 @@ fn connect(runtime: &std::path::Path) -> UnixStream {
             Ok(s) => return s,
             Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "agent never answered: {e}"),
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -207,7 +207,7 @@ fn the_shipped_binary_ignores_the_test_home_variable() {
             child.kill().expect("kill");
             panic!("dybw-agent started on the home DYBW_TEST_PASSWD_HOME named");
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(1));
     }
     let out = child.wait_with_output().expect("output");
     assert!(!out.status.success());

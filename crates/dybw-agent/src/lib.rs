@@ -118,6 +118,10 @@ fn run_on(passwd: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     let touch_id = config.touch_id_confirm()?;
     let user = trust.user.clone();
     let dir = socket::socket_dir(&var, user.uid);
+    // The stop signals are caught before a client can see the socket: one that comes right after it stops the agent
+    // cleanly instead of killing it.
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let stop = runtime.block_on(async { stop_signal() })?;
     // The lock file stays held until the process ends.
     let (listener, lock) = socket::bind(&dir, user.uid)?;
     let ssh_listener = socket::bind_ssh(&dir, user.uid, &lock)?;
@@ -131,8 +135,7 @@ fn run_on(passwd: Option<std::path::PathBuf>) -> anyhow::Result<()> {
     let confirm = Arc::new(ssh_agent::Confirm(agent.clone()));
     let ssh = Arc::new(ssh_agent::SshAgent::new(agent.clone(), ssh_profiles, confirm));
     let _ = agent.ssh.set(Arc::downgrade(&ssh));
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let served = runtime.block_on(server::serve(agent, listener, Some((ssh_listener, ssh)), stop_signal()));
+    let served = runtime.block_on(server::serve(agent, listener, Some((ssh_listener, ssh)), stop));
     drop(lock);
     served.map_err(anyhow::Error::from)
 }
@@ -161,14 +164,16 @@ fn init_logging() {
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 }
 
-/// Resolves on SIGTERM or SIGINT.
-async fn stop_signal() -> std::io::Result<()> {
+/// Catches SIGTERM and SIGINT from now on; what it returns resolves on the first of either.
+fn stop_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
     use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate())?;
-    tokio::select! {
-        _ = term.recv() => Ok(()),
-        interrupt = tokio::signal::ctrl_c() => interrupt,
-    }
+    let (mut term, mut interrupt) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => Ok(()),
+            _ = interrupt.recv() => Ok(()),
+        }
+    })
 }
 
 #[cfg(test)]
